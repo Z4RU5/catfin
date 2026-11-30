@@ -1,0 +1,25 @@
+[Unit]
+Description=Catfin's drive agent: lists the USB drive and copies what was picked (started by udev at plug-in)
+RequiresMountsFor=/srv/data
+# the drive is mounted read-only first by catfin-usb-mount.service, and unmounted when this ends
+Requires=catfin-usb-mount.service
+After=catfin-usb-mount.service local-fs.target
+# it runs while the drive is plugged in and ends when it is gone; the mount is read-only, so pulling it is safe
+
+[Service]
+Type=exec
+User=catfin
+Group=catfin
+EnvironmentFile=/etc/catfin/usb.env
+ExecStart=/usr/bin/python3 /opt/catfin/server/catfin_drive.py --config /etc/catfin/config.json --device /dev/disk/by-uuid/${CATFIN_USB_UUID}
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/catfin
+ReadWritePaths=/srv/data/catfin
+PrivateTmp=yes
+PrivateNetwork=yes
+Restart=no
+UMask=0027

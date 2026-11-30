@@ -1,0 +1,10 @@
+[Unit]
+Description=Catfin: look for missing posters and refresh ratings, a few minutes after boot and every 6 hours
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

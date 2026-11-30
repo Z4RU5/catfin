@@ -1,0 +1,24 @@
+[Unit]
+Description=Catfin: posters, descriptions and ratings (TVmaze, IMDb, Wikidata, Wikipedia; no account, no key)
+RequiresMountsFor=/srv/data
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=catfin
+Group=catfin
+# the one part of Catfin that goes to the internet; the web service itself only talks to localhost
+ExecStart=/usr/bin/python3 /opt/catfin/server/catfin_meta.py --config /etc/catfin/config.json
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=30min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/catfin
+ReadWritePaths=/srv/data/catfin
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0027

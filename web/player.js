@@ -1,0 +1,597 @@
+// Catfin's player: its own controls over one <video> that is reused from episode to episode.
+// Tap: show or hide the controls (a mouse click plays and pauses). Double tap on the left or right: 10 s back or
+// forward, and more taps add up, as on YouTube. Buttons: 10 s back and forward, 30 s ahead (intros), subtitles,
+// next episode, full screen. Keys: space/K, ←/→ or J/L (10 s), S (30 s), F, N, M, C.
+// Resumes by itself 5 s before where you were, saves the place every 5 s and at once on pause, seek and leaving,
+// marks watched at 90 % (the server decides) and at the end, and counts down 10 s to the next episode.
+'use strict';
+
+window.Player = (() => {
+  const SAVE_EVERY = 5000;
+  const VCODEC = { h264: 'avc1.640028', hevc: 'hvc1.1.6.L120.90', av1: 'av01.0.08M.08', vp9: 'vp09.00.40.08', vp8: 'vp8' };
+  const ACODEC = { aac: 'mp4a.40.2', mp3: 'mp4a.6B', opus: 'opus', flac: 'flac', vorbis: 'vorbis' };
+  const I = (n) => window.icon(n);
+
+  let root = null, video = null, item = null, local = null;
+  let saveTimer = null, hideTimer = null, countdown = null;
+  let ready = false, lastSaved = -1, dragging = false;
+  let fullByUs = false;  // full screen asked for only to turn the screen (see turn()); leaving it leaves the player
+
+  function canPlay(file) {
+    if (!file || !file.vcodec) return false;
+    const box = file.mime === 'video/webm' ? 'video/webm' : 'video/mp4';
+    const codecs = [VCODEC[file.vcodec], file.acodec ? ACODEC[file.acodec] : null].filter(Boolean);
+    if (codecs.length < (file.acodec ? 2 : 1)) return false;
+    const type = box + '; codecs="' + codecs.join(', ') + '"';
+    if (document.createElement('video').canPlayType(type) === 'probably') return true;
+    return !!(window.MediaSource && MediaSource.isTypeSupported && MediaSource.isTypeSupported(type));
+  }
+
+  const skipIcon = (dir, n) => '<span class="skipicon">' + I(dir < 0 ? 'replay' : 'forward') + '<small>' + n + '</small></span>';
+
+  function build(view) {
+    view.innerHTML = '<div class="player"><video playsinline preload="auto"></video>' +
+      '<div class="ripple left"><div>' + I('replay') + '<span></span></div></div><div class="ripple right"><div>' + I('forward') + '<span></span></div></div>' +
+      '<div class="spinner" hidden></div>' +
+      '<div class="ui"><div class="shade"></div>' +
+      '<div class="head"><button class="pbtn" data-act="back" aria-label="Back">' + I('back') + '</button><div class="title"><b></b><span></span></div></div>' +
+      '<div class="mid"><button class="pbtn" data-act="b10" aria-label="10 seconds back">' + skipIcon(-1, 10) + '</button>' +
+      '<button class="pbtn play" data-act="play" aria-label="Play">' + I('play') + '</button>' +
+      '<button class="pbtn" data-act="f10" aria-label="10 seconds forward">' + skipIcon(1, 10) + '</button></div>' +
+      '<div class="foot"><div class="seek" role="slider" aria-label="Position" tabindex="0"><div class="track"><div class="buf"></div><div class="done"></div><div class="knob"></div></div><div class="tip"></div></div>' +
+      '<div class="times"><span class="cur">0:00</span><span class="rem"></span></div>' +
+      '<div class="tools"><button class="pbtn skip30" data-act="b30" aria-label="30 seconds back">' + I('rewind') + '30 s</button>' +
+      '<button class="pbtn skip30" data-act="f30" aria-label="30 seconds forward">30 s' + I('skip') + '</button><span class="gap"></span>' +
+      '<button class="pbtn" data-act="mute" aria-label="Sound" hidden>' + I('volume') + '</button>' +
+      '<button class="pbtn" data-act="cc" aria-label="Audio and subtitles" hidden>' + I('cc') + '</button>' +
+      '<button class="pbtn" data-act="next" aria-label="Next episode" hidden>' + I('next') + '</button>' +
+      '<button class="pbtn" data-act="fs" aria-label="' + (matchMedia('(pointer: coarse)').matches ? 'Turn the screen' : 'Full screen') + '">' +
+      I('full') + '</button></div></div></div>' +
+      '<div class="notice" hidden></div></div>';
+    root = view.querySelector('.player');
+    video = root.querySelector('video');
+    if (!matchMedia('(pointer: coarse)').matches) root.querySelector('[data-act=mute]').hidden = false;
+    root.addEventListener('click', onButton);
+    root.addEventListener('pointerup', onSurface);
+    root.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse') wake(); });
+    root.addEventListener('dblclick', (e) => { if (!touch && !e.target.closest('button, .seek')) fullscreen(); });  // (a double tap on a phone skips 10 s)
+    seekBar(root.querySelector('.seek'));
+    video.addEventListener('loadedmetadata', onMeta);
+    video.addEventListener('timeupdate', paintTime);
+    video.addEventListener('progress', paintTime);
+    video.addEventListener('play', () => { paintPlay(); hideCard(); wake(); });
+    video.addEventListener('pause', () => { paintPlay(); save(); wake(); });
+    video.addEventListener('seeked', () => save());
+    video.addEventListener('waiting', () => { root.querySelector('.spinner').hidden = false; });
+    video.addEventListener('playing', () => { root.querySelector('.spinner').hidden = true; });
+    video.addEventListener('canplay', () => { root.querySelector('.spinner').hidden = true; });
+    video.addEventListener('ended', onEnded);
+    video.addEventListener('error', onError);
+    video.addEventListener('volumechange', () => { root.querySelector('[data-act=mute]').innerHTML = I(video.muted ? 'mute' : 'volume'); });
+    document.addEventListener('fullscreenchange', () => {
+      if (!root) return;
+      if (!touch) root.querySelector('[data-act=fs]').innerHTML = I(document.fullscreenElement ? 'unfull' : 'full');
+      // a phone whose screen could only be turned in full screen: Android's back button first leaves full screen;
+      // that press means "out of the video", so it leaves the player too (one press, not two)
+      if (touch && fullByUs && !document.fullscreenElement) { fullByUs = false; back(); }
+    });
+  }
+
+  async function open(id, view) {
+    document.body.classList.add('playing');
+    const fresh = !root || !view.contains(root);
+    if (fresh) build(view);
+    if (fresh && touch && !landscapeNow()) turn('landscape');  // at once, while the tap that opened it still counts
+    await load(id);
+  }
+
+  async function load(id) {
+    clearCountdown();
+    if (item && ready) await save(true);
+    ready = false;
+    lastSaved = -1;
+    local = window.Offline.ready(id);  // downloaded to this device: played from here, online or not
+    try {
+      item = await Catfin.get('/api/item/' + id);  // fresh from the server: another device may have moved on
+    } catch (e) {
+      if (!(e instanceof Catfin.NoNetwork) || !local) throw e;
+      item = fromDownload(local);
+    }
+    if (local && local.position > (item.position || 0) && !navigator.onLine) item.position = local.position;
+    if (local && item.next && !window.Offline.ready(item.next) && !navigator.onLine) item.next = null;
+    const isEp = item.kind === 'episode';
+    root.querySelector('.title b').textContent = isEp ? item.show.title : item.title;
+    root.querySelector('.title span').textContent = isEp ? Catfin.epLabel(item) + (item.episode_title ? ' · ' + item.episode_title : '') : (item.year || '');
+    document.title = (isEp ? item.show.title + ' ' + Catfin.epLabel(item) : item.title) + ' · Catfin';
+    root.querySelector('[data-act=next]').hidden = !item.next;
+    hideCard();
+    mediaSession();
+    const notice = root.querySelector('.notice');
+    notice.hidden = true;
+    stopWaiting();
+    const f0 = local ? { id: local.fid, status: 'ok', mime: local.mime, vcodec: local.vcodec, acodec: local.acodec } : item.file;
+    // (an episode being prepared again for another soundtrack still plays its old copy: "playable")
+    const f = f0 && f0.playable && f0.status !== 'ok' && f0.status !== 'converted' ? Object.assign({}, f0, { status: 'converted' }) : f0;
+    let why = null, offer = null;
+    if (!local && item.where !== 'server') {
+      const busy = item.where === 'queued' || item.where === 'copying';
+      why = busy ? 'This is on its way from the drive to ' + Catfin.esc(Catfin.host()) + '. It plays once it’s there.'
+        : item.where === 'gone' ? 'This isn’t on ' + Catfin.esc(Catfin.host()) + ' or on the drive any more.'
+        : 'This is on the drive, not on ' + Catfin.esc(Catfin.host()) + ' yet.' + (item.drive_connected ? '' : ' The drive isn’t plugged in: it comes over at the next plug-in.');
+      if (item.where === 'drive' || item.where === 'failed') offer = '<button class="btn main" data-act="get">' + I('server') + 'Get onto ' + Catfin.esc(Catfin.host()) + '</button>';
+    } else if (!f) {
+      why = 'There is no file for this.';
+    } else if (f.status === 'failed') {
+      why = 'This file is broken. ' + (f.error || '');
+    } else if (f.status !== 'ok' && f.status !== 'converted') {
+      why = f.status === 'unsupported' ? 'This video (' + f.vcodec + ') would need re-encoding, which Catfin can’t do yet.'
+        : 'Catfin is getting this ready for the browser' + (f.progress ? ': ' + Math.round(f.progress * 100) + '%' : '') + '. It takes a minute or two.';
+      offer = '<button class="btn" data-act="try">Try anyway</button>';
+    } else if (!canPlay(f)) {
+      why = 'This device may not play ' + f.vcodec + (f.acodec ? ' with ' + f.acodec + ' sound' : '') + '.';
+      offer = '<button class="btn" data-act="try">Try anyway</button>';
+    }
+    if (why) {
+      notice.innerHTML = '<p>' + Catfin.esc(why) + '</p>' + (offer || '');
+      notice.hidden = false;
+      root.querySelector('.mid').hidden = true;
+      video.removeAttribute('src');
+      video.load();
+      show(true);
+      return;
+    }
+    start();
+  }
+
+  function start() {
+    root.querySelector('.notice').hidden = true;
+    root.querySelector('.mid').hidden = false;
+    video.querySelectorAll('track').forEach((t) => t.remove());
+    const subs = local ? local.subs.map((s) => ({ url: s.local, lang: s.lang, label: s.label })) : (item.file && item.file.subtitles) || [];
+    for (const s of subs) {
+      const t = document.createElement('track');
+      t.kind = 'subtitles';
+      t.src = s.url;
+      t.srclang = (s.lang || 'und').slice(0, 3);
+      t.label = s.label || s.lang;
+      video.appendChild(t);
+    }
+    const soundtracks = !local && item.file && item.file.tracks ? item.file.tracks.audio.length : 0;
+    root.querySelector('[data-act=cc]').hidden = !subs.length && soundtracks < 2;
+    video.src = local ? '/offline/' + local.fid : '/media/' + item.file.id;
+    // the server is preparing this episode with the show's other soundtrack: play the old copy, switch when it's ready
+    const tr = !local && item.file && item.file.tracks;
+    if (tr && tr.wanted && tr.playing && !sameLang(tr.wanted, tr.playing)) waitForAudio(tr.wanted);
+    video.play().catch(() => show(true));  // autoplay refused: the big play button is there
+    clearInterval(saveTimer);
+    saveTimer = setInterval(() => { if (!video.paused && ready) save(); }, SAVE_EVERY);
+  }
+
+  function onMeta() {
+    const dur = video.duration || item.duration;
+    const pos = item.position || 0;
+    if (swapAt !== null) {  // the same episode with another soundtrack: carry on where it was
+      video.currentTime = swapAt;
+      swapAt = null;
+    } else if (pos > 30 && dur && pos < 0.9 * dur && !item.watched) {
+      video.currentTime = Math.max(0, pos - 5);  // quietly, 5 s before where you were (no message)
+    }
+    // subtitles: the show's own choice, else Settings (this device's last choice when offline)
+    Catfin.prefs().then((p) => p.subs).catch(() => { try { return localStorage.getItem('catfin.cc') || 'off'; } catch (_) { return 'off'; } })
+      .then(showSubs);
+    ready = true;
+    paintTime();
+  }
+
+  // ---------- the surface: taps and double taps
+  let taps = 0, tapSide = 0, tapTimer = null, lastTap = 0;
+  function onSurface(e) {
+    if (e.target.closest('button, .seek, .notice, .card-next, .menu')) return;
+    if (e.pointerType === 'mouse') {  // a mouse: click plays or pauses (or closes an open panel), the controls follow the mouse
+      if (e.button === 0 && !closeMenu() && video.getAttribute('src')) toggle();
+      return;
+    }
+    if (root.querySelector('.menu')) { closeMenu(); wake(); return; }  // a tap on the picture: close the panel first
+    const rect = root.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width;
+    const side = x < 0.35 ? -1 : x > 0.65 ? 1 : 0;
+    const now = Date.now();
+    if (side && side === tapSide && now - lastTap < 650 && taps > 0) {
+      clearTimeout(tapTimer);
+      taps += 1;
+      jump(side * 10, side, (taps - 1) * 10);
+    } else {
+      taps = 1;
+      tapSide = side;
+      clearTimeout(tapTimer);
+      tapTimer = setTimeout(() => { if (taps === 1) toggleUi(); taps = 0; }, 280);
+    }
+    lastTap = now;
+  }
+  function jump(sec, side, total) {
+    if (!video.getAttribute('src')) return;
+    video.currentTime = Math.max(0, Math.min((video.duration || 0) - 0.5, video.currentTime + sec));
+    if (side) {
+      const r = root.querySelector(side < 0 ? '.ripple.left' : '.ripple.right');
+      r.querySelector('span').textContent = (total || Math.abs(sec)) + ' seconds';
+      r.classList.remove('show');
+      void r.offsetWidth;
+      r.classList.add('show');
+    }
+    wake();
+  }
+
+  function toggle() { video.paused ? video.play().catch(() => {}) : video.pause(); }
+  function paintPlay() {
+    const b = root.querySelector('[data-act=play]');
+    b.innerHTML = I(video.paused ? 'play' : 'pause');
+    b.setAttribute('aria-label', video.paused ? 'Play' : 'Pause');
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = video.paused ? 'paused' : 'playing';
+  }
+
+  // ---------- showing and hiding the controls
+  // The controls (and an open panel) fade after a few seconds without a tap, playing or paused; they stay
+  // only while something waits for an answer: a notice, the next-episode card, a drag on the seek bar.
+  function show(stay) {
+    root.classList.remove('hide');
+    clearTimeout(hideTimer);
+    if (!stay) hideTimer = setTimeout(hideUi, root.querySelector('.menu:not(.out)') ? 6000 : 3500);
+  }
+  function hideUi() {
+    if (!root || dragging || !root.querySelector('.notice').hidden || root.querySelector('.card-next')) return;
+    closeMenu();
+    root.classList.add('hide');
+  }
+  function closeMenu() {
+    const m = root && root.querySelector('.menu');
+    if (!m) return false;
+    m.classList.add('out');
+    setTimeout(() => m.remove(), 200);
+    return true;
+  }
+  function wake() { if (root) show(false); }
+  function toggleUi() {
+    if (closeMenu()) return wake();  // a tap on the picture closes an open panel
+    if (root.classList.contains('hide')) wake(); else hideUi();
+  }
+
+  // ---------- the seek bar
+  function seekBar(el) {
+    const tip = el.querySelector('.tip');
+    const at = (e) => {
+      const r = el.getBoundingClientRect();
+      return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    };
+    const preview = (e) => {
+      if (!video.duration) return;
+      const f = at(e);
+      tip.textContent = Catfin.clock(f * video.duration);
+      tip.style.left = (f * 100) + '%';
+      if (dragging) paintAt(f);
+    };
+    el.addEventListener('pointermove', preview);
+    el.addEventListener('pointerdown', (e) => {
+      if (!video.duration) return;
+      dragging = true;
+      el.classList.add('drag');
+      el.setPointerCapture(e.pointerId);
+      preview(e);
+      show(true);
+    });
+    const end = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      el.classList.remove('drag');
+      video.currentTime = at(e) * video.duration;
+      wake();
+    };
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', () => { dragging = false; el.classList.remove('drag'); });
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); jump(e.key === 'ArrowLeft' ? -10 : 10, 0); }
+    });
+  }
+  function paintAt(f) {
+    root.querySelector('.seek .done').style.width = (f * 100) + '%';
+    root.querySelector('.seek .knob').style.left = (f * 100) + '%';
+    root.querySelector('.times .cur').textContent = Catfin.clock(f * (video.duration || 0));
+  }
+  function paintTime() {
+    if (!root || dragging) return;
+    const d = video.duration || 0;
+    const t = video.currentTime || 0;
+    paintAt(d ? t / d : 0);
+    root.querySelector('.times .rem').textContent = d ? '−' + Catfin.clock(d - t) : '';
+    let buf = 0;
+    for (let i = 0; i < video.buffered.length; i++) if (video.buffered.start(i) <= t + 1) buf = Math.max(buf, video.buffered.end(i));
+    root.querySelector('.seek .buf').style.width = (d ? (buf / d) * 100 : 0) + '%';
+    root.querySelector('.seek').setAttribute('aria-valuetext', Catfin.clock(t) + ' of ' + Catfin.clock(d));
+  }
+
+  // ---------- subtitles
+  function paintCc() {
+    const on = [...video.textTracks].some((t) => t.mode === 'showing');
+    root.querySelector('[data-act=cc]').classList.toggle('on', on);
+  }
+  // 'eng' and 'en' are the same language; Settings uses the three-letter codes
+  const LANG_ALIASES = { en: 'eng', nl: 'dut', nld: 'dut', fr: 'fre', fra: 'fre', de: 'ger', deu: 'ger', it: 'ita', ja: 'jpn',
+    ko: 'kor', pt: 'por', ru: 'rus', es: 'spa', tr: 'tur' };
+  const norm = (code) => { const c = String(code || '').toLowerCase(); return LANG_ALIASES[c] || c; };
+  function sameLang(a, b) { return norm(a) === norm(b); }
+  // Subtitles: the show's (or film's) own choice when this episode has that language, else the Settings default when it
+  // has that, else off. Choosing in the panel becomes the show's choice (kept on the server, for every episode and device).
+  function showSubs(prefsSubs) {
+    const tracks = [...video.textTracks];
+    const own = item && item.file && item.file.tracks && item.file.tracks.pref ? item.file.tracks.pref.subs : null;
+    const tryCode = (code) => code && code !== 'off' && tracks.find((t) => sameLang(t.language, code));
+    let t = null;
+    if (own === 'off') t = null;
+    else t = tryCode(own) || tryCode(prefsSubs);
+    tracks.forEach((x) => { x.mode = x === t ? 'showing' : 'disabled'; });
+    paintCc();
+  }
+  function setCc(lang) {
+    [...video.textTracks].forEach((t) => { t.mode = lang !== null && t.language === lang ? 'showing' : 'disabled'; });
+    const code = lang === null ? 'off' : norm(lang);
+    try { localStorage.setItem('catfin.cc', code); } catch (_) { /* no storage */ }
+    if (item && item.file && item.file.tracks) item.file.tracks.pref = Object.assign({}, item.file.tracks.pref, { subs: code });
+    if (item && !local) Catfin.post('/api/tracks', { item: item.id, subs: code }).catch(() => {});
+    paintCc();
+  }
+
+  // Sound: a browser plays one soundtrack per file, so another language means the server prepares this episode again with
+  // it (about 2 minutes) and the show's other episodes after it; the player switches over by itself, at the same place.
+  let waitFor = null, waitTimer = null, swapAt = null;
+  async function setAudio(lang) {
+    const tr = item.file.tracks;
+    try {
+      await Catfin.post('/api/tracks', { item: item.id, audio: lang });
+      tr.pref = Object.assign({}, tr.pref, { audio: lang });
+      tr.wanted = lang;
+    } catch (e) { Catfin.toast(Catfin.esc(e.message || e)); return; }
+    if (lang === tr.playing) { stopWaiting(); return; }
+    Catfin.toast('Getting ' + langName(lang) + ' ready: about 2 minutes. It switches by itself, right here.', 5000);
+    waitForAudio(lang);
+  }
+  function waitForAudio(lang) {
+    stopWaiting();
+    waitFor = lang;
+    const id = item.id;
+    waitTimer = setInterval(async () => {
+      if (!item || item.id !== id) return stopWaiting();
+      let fresh;
+      try { fresh = await Catfin.get('/api/item/' + id); } catch (_) { return; }
+      const f = fresh.file;
+      if (f && f.tracks && f.tracks.playing === waitFor && ['ok', 'converted'].includes(f.status)) {
+        stopWaiting();
+        item.file = f;
+        swapAt = video.currentTime;
+        const playing = !video.paused;
+        video.src = '/media/' + f.id + '?v=' + Date.now();  // the new copy, from where you are
+        if (playing) video.play().catch(() => show(true));
+        Catfin.toast(langName(f.tracks.playing) + ' sound', 2000);
+      }
+    }, 5000);
+  }
+  function stopWaiting() { clearInterval(waitTimer); waitTimer = null; waitFor = null; }
+  function langName(code) {
+    const a = item && item.file && item.file.tracks ? item.file.tracks.audio.find((x) => sameLang(x.lang, code)) : null;
+    return a ? a.label : String(code || '').toUpperCase();
+  }
+
+  // the Audio & subtitles panel (one button, like a streaming app)
+  function ccMenu() {
+    if (closeMenu()) return wake();
+    const subs = [...video.textTracks];
+    const tr = item && item.file && item.file.tracks;
+    const audio = !local && tr ? tr.audio : [];
+    const m = document.createElement('div');
+    m.className = 'menu tracks';
+    const showing = subs.find((t) => t.mode === 'showing');
+    let h = '';
+    if (audio.length) {
+      h += '<div class="col"><h4>Audio</h4>' + audio.map((a) => {
+        const on = sameLang(a.lang, waitFor || tr.wanted || tr.playing);
+        const note = on && !sameLang(a.lang, tr.playing) ? '<small>getting ready…</small>' : '';
+        return '<button data-audio="' + a.lang + '" class="' + (on ? 'on' : '') + '">' + I('check') + '<span>' + Catfin.esc(a.label) + note + '</span></button>';
+      }).join('') + '</div>';
+    }
+    h += '<div class="col"><h4>Subtitles</h4><button data-cc="" class="' + (showing ? '' : 'on') + '">' + I('check') + '<span>Off</span></button>' +
+      subs.map((t, i) => '<button data-cc="' + i + '" class="' + (t === showing ? 'on' : '') + '">' + I('check') + '<span>' + Catfin.esc(t.label || t.language) + '</span></button>').join('') + '</div>';
+    m.innerHTML = h + '<p class="hint">Kept for ' + (item.kind === 'episode' ? 'every episode of ' + Catfin.esc(item.show.title) : 'this film') +
+      ' where it exists; otherwise your Settings.</p>';
+    m.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const b = e.target.closest('[data-cc], [data-audio]');
+      if (!b) return;
+      if (b.dataset.audio) setAudio(b.dataset.audio);
+      else setCc(b.dataset.cc === '' ? null : subs[Number(b.dataset.cc)].language);
+      closeMenu();
+      wake();
+    });
+    ['pointerdown', 'scroll', 'wheel'].forEach((t) => m.addEventListener(t, wake, { passive: true }));  // reading it: not yet
+    root.appendChild(m);
+    wake();  // like the rest, it fades after a few seconds without a tap
+  }
+
+  // ---------- saving the place
+  async function save(keepalive = false) {
+    if (!item || !ready || !video || !isFinite(video.duration)) return;
+    const pos = video.currentTime;
+    if (Math.abs(pos - lastSaved) < 1 && !keepalive) return;
+    lastSaved = pos;
+    const body = { item: item.id, position: pos, duration: video.duration, device: Catfin.device() };
+    window.Offline.savePosition(item.id, pos, video.duration, pos >= 0.9 * video.duration);
+    try {
+      const r = await Catfin.post('/api/progress', body, keepalive);
+      if (item) item.watched = r.watched;
+    } catch (e) {
+      if (e instanceof Catfin.NoNetwork) window.Offline.queue(body);  // sent when the network is back
+    }
+  }
+
+  // an item built from a download alone (no network): enough to play it and to count down to a downloaded next one
+  function fromDownload(d) {
+    const nx = d.next && window.Offline.ready(d.next);
+    return { id: d.id, kind: d.kind, title: d.title, show: d.show, season: d.season, episode: d.episode,
+      episode_title: d.episode_title, year: d.year, duration: d.duration, position: d.position || 0, watched: !!d.watched,
+      where: 'phone', next: nx ? nx.id : null,
+      next_brief: nx ? { season: nx.season, episode: nx.episode, episode_title: nx.episode_title, art: {} } : null };
+  }
+
+  // ---------- the end, and the next episode
+  function onEnded() {
+    if (!item) return;
+    save(true);
+    show(true);
+    if (!item.next) return;
+    const nb = item.next_brief || {};
+    let left = 10;
+    const card = document.createElement('div');
+    card.className = 'card-next';
+    const pic = Catfin.stillOf(nb);
+    card.innerHTML = (pic ? '<img src="' + Catfin.esc(pic) + '" alt="">' : '') + '<div class="c"><div class="k">Next in ' + left + ' s</div>' +
+      '<div class="n">' + Catfin.esc(Catfin.epLabel(nb)) + (nb.episode_title ? ' · ' + Catfin.esc(nb.episode_title) : '') + '</div>' +
+      '<div class="btns"><button class="btn main" data-act="next">' + I('play') + 'Play now</button><button class="btn" data-act="cancel">Cancel</button></div></div>';
+    root.appendChild(card);
+    countdown = setInterval(() => {
+      left -= 1;
+      if (left <= 0) { clearCountdown(); next(); } else card.querySelector('.k').textContent = 'Next in ' + left + ' s';
+    }, 1000);
+  }
+  function clearCountdown() { clearInterval(countdown); countdown = null; }
+  function hideCard() { clearCountdown(); if (root) root.querySelectorAll('.card-next, .menu').forEach((c) => c.remove()); }
+  async function next() {
+    if (!item || !item.next) return;
+    const id = item.next;
+    history.replaceState(null, '', '#/play/' + id);
+    await load(id);
+  }
+
+  function onError() {
+    if (!item || !video.getAttribute('src')) return;
+    const f = item.file || local || {};
+    const n = root.querySelector('.notice');
+    n.innerHTML = '<p>This device can’t play this file (' + Catfin.esc(f.vcodec) + ', ' + Catfin.esc(f.acodec || 'no sound') + ').</p>';
+    n.hidden = false;
+    root.querySelector('.mid').hidden = true;
+    show(true);
+  }
+
+  async function getOntoServer() {
+    try {
+      const r = await Catfin.post('/api/get', { item: item.id });
+      Catfin.toast(r.queued ? 'Coming over from the drive (' + Catfin.bytes(r.bytes) + ')' : 'Already on its way', 3000);
+      await load(item.id);
+    } catch (e) { Catfin.toast(Catfin.esc(e.message || e)); }
+  }
+
+  // Back: to wherever the video was opened from (the show, Home, Downloads ...), as a real step back in the history,
+  // so the phone's back button after it goes on through the app and never drops out of it.
+  function back() {
+    const parent = item && item.kind === 'episode' ? '#/show/' + item.show.id : item ? '#/film/' + item.id : '#/';
+    Catfin.goBack(parent);
+  }
+
+  // A phone: the video opens in landscape, and the button turns it the other way. The screen is turned without asking
+  // for full screen where the browser allows it (the installed app), because full screen makes Chrome show its own
+  // "drag from top to exit full screen" note; only when turning is refused is full screen asked for, then turned.
+  const touch = matchMedia('(pointer: coarse)').matches;
+  async function turn(to) {
+    const o = screen.orientation;
+    if (!o || !o.lock) return false;
+    try { await o.lock(to); return true; } catch (_) { /* this browser wants full screen first */ }
+    if (!document.fullscreenElement && root && root.requestFullscreen) {
+      try { await root.requestFullscreen({ navigationUI: 'hide' }); fullByUs = true; await o.lock(to); return true; } catch (_) { return false; }
+    }
+    return false;
+  }
+  function landscapeNow() { return screen.orientation ? screen.orientation.type.startsWith('landscape') : innerWidth > innerHeight; }
+  function rotate() { turn(landscapeNow() ? 'portrait' : 'landscape'); }
+
+  function fullscreen() {
+    if (touch) return rotate();
+    if (document.fullscreenElement) return document.exitFullscreen().catch(() => {});
+    if (root.requestFullscreen) {
+      root.requestFullscreen({ navigationUI: 'hide' }).then(() => {
+        if (screen.orientation && screen.orientation.lock && video.videoWidth > video.videoHeight) screen.orientation.lock('landscape').catch(() => {});
+      }).catch(() => {});
+    } else if (video.webkitEnterFullscreen) {
+      video.webkitEnterFullscreen();
+    }
+  }
+
+  function onButton(e) {
+    const b = e.target.closest('[data-act]');
+    if (!b) return;
+    e.stopPropagation();
+    const a = b.dataset.act;
+    if (a === 'back') back();
+    else if (a === 'play') toggle();
+    else if (a === 'b10') jump(-10, 0);
+    else if (a === 'f10') jump(10, 0);
+    else if (a === 'f30') jump(30, 0);
+    else if (a === 'b30') jump(-30, 0);
+    else if (a === 'next') next();
+    else if (a === 'cancel') hideCard();
+    else if (a === 'fs') fullscreen();
+    else if (a === 'cc') ccMenu();
+    else if (a === 'mute') video.muted = !video.muted;
+    else if (a === 'try') start();
+    else if (a === 'get') getOntoServer();
+    if (a !== 'cc' && a !== 'back') wake();
+  }
+
+  // the phone's lock screen and headset buttons
+  function mediaSession() {
+    if (!('mediaSession' in navigator) || !item) return;
+    const isEp = item.kind === 'episode';
+    const art = (isEp ? item.show && item.show.art : item.art) || {};
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: isEp ? Catfin.epLabel(item) + (item.episode_title ? ' · ' + item.episode_title : '') : item.title,
+        artist: isEp ? item.show.title : 'Catfin', album: 'Catfin',
+        artwork: art.poster ? [{ src: location.origin + art.poster, sizes: '600x900', type: 'image/jpeg' }] : [],
+      });
+      const h = { play: () => video.play(), pause: () => video.pause(), seekbackward: () => jump(-10, 0), seekforward: () => jump(10, 0),
+        nexttrack: item.next ? () => next() : null };
+      for (const [k, fn] of Object.entries(h)) navigator.mediaSession.setActionHandler(k, fn);
+    } catch (_) { /* not every browser has every action */ }
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (!root || !document.body.classList.contains('playing') || e.target.closest('input, textarea') || e.ctrlKey || e.metaKey || e.altKey) return;
+    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    const map = { ' ': toggle, k: toggle, ArrowLeft: () => jump(-10, -1, 10), j: () => jump(-10, -1, 10), ArrowRight: () => jump(10, 1, 10),
+      l: () => jump(10, 1, 10), s: () => jump(30, 0), a: () => jump(-30, 0), f: fullscreen, n: next, m: () => { video.muted = !video.muted; }, c: ccMenu };
+    if (k === 'Escape' && !document.fullscreenElement) { back(); return; }
+    if (!map[k] || (k === ' ' && e.target.closest('button'))) return;
+    e.preventDefault();
+    map[k]();
+    wake();
+  });
+  window.addEventListener('pagehide', () => save(true));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) save(true); });
+
+  function stop() {
+    if (!video) return;
+    if (ready) save(true);
+    clearInterval(saveTimer);
+    clearTimeout(hideTimer);
+    clearCountdown();
+    stopWaiting();
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    fullByUs = false;  // (leaving full screen here is not a back press)
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (_) { /* never locked */ }
+    ready = false;
+    item = null;
+    root = null;
+    video = null;
+    document.title = 'Catfin';
+  }
+
+  return { open, stop, canPlay };
+})();

@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""The drive agent: runs while the USB drive is plugged into the server (catfin-drive.service, started by udev).
+
+  catfin_drive.py --config /etc/catfin/config.json [--source <folder>] [--device /dev/disk/by-uuid/...] [--once]
+
+1. Lists the drive's media folder into the database (the remembered list the app shows when the drive is out).
+2. Copies what the owner picked ("Get onto the server", the `wanted` queue) into the library, one file at a time:
+   through <name>.part, carrying on from what an earlier run left (less 1 MiB), fsync, size check, the drive's mtime,
+   rename. A cancel from the app is noticed between pieces. After each file the server's library is rescanned; the server's
+   converter takes it from there.
+3. In between, probes the drive's files (length and codecs), a few at a time.
+It writes a heartbeat into the database every few seconds (the app's "drive connected") and ends when the drive is
+gone (the device node disappears or the folder stops answering), or with --once when there is nothing left to do.
+The drive is only ever opened for reading; systemd mounts it read-only before and unmounts it after.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import db  # noqa: E402
+import drive  # noqa: E402
+import library  # noqa: E402
+
+CHUNK = 4 * 1024 * 1024
+BACK = 1024 * 1024
+IDLE = 3
+
+
+class Cancelled(Exception):
+    pass
+
+
+def alive(src, device=None):
+    if device and not os.path.exists(device):
+        return False
+    try:
+        os.listdir(src)
+        return True
+    except OSError:
+        return False
+
+
+def beat(message=None):
+    db.set_meta("drive_heartbeat", db.now())
+    db.set_meta("drive_seen", db.now())
+    if message is not None:
+        db.set_meta("drive_message", message)
+
+
+def copy_one(src_file, dst_file, size, mtime, on_bytes):
+    """Copies through dst_file + '.part', carrying on from what an earlier run left. on_bytes(done) as it goes
+    (it may raise Cancelled). The source is opened read-only."""
+    os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+    part = dst_file + ".part"
+    done = os.path.getsize(part) if os.path.exists(part) else 0
+    done = 0 if done > size else max(0, done - BACK)
+    fd = os.open(src_file, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as r, open(part, "r+b" if os.path.exists(part) else "wb") as w:
+            w.truncate(done)
+            w.seek(done)
+            r.seek(done)
+            while done < size:
+                buf = r.read(min(CHUNK, size - done))
+                if not buf:
+                    raise OSError("the file on the drive ended early (%d of %d bytes)" % (done, size))
+                w.write(buf)
+                done += len(buf)
+                on_bytes(done)
+            w.flush()
+            os.fsync(w.fileno())
+    finally:
+        os.close(fd)
+    if os.path.getsize(part) != size:
+        raise OSError("size check failed for " + dst_file)
+    os.utime(part, (mtime, mtime))
+    os.replace(part, dst_file)
+
+
+def next_job():
+    """The next pick the drive has: one cut off earlier first, then in the order they were asked for."""
+    return db.row("""SELECT w.rel_path, w.item_id, d.size, d.mtime FROM wanted w JOIN drive_files d USING (rel_path)
+                     WHERE w.status IN ('copying','queued') AND d.present=1
+                     ORDER BY w.status='copying' DESC, w.requested_at, d.role DESC, w.rel_path LIMIT 1""")
+
+
+def copy_job(data, src, job):
+    rel = job["rel_path"]
+    dst = os.path.join(data, "library", *rel.split("/"))
+    db.run("UPDATE wanted SET status='copying', message=NULL, updated_at=? WHERE rel_path=?", (db.now(), rel))
+    marks, last = [], [0.0]
+
+    def on_bytes(done):
+        now = time.monotonic()
+        if now - last[0] < 1:
+            return
+        last[0] = now
+        marks.append((now, done))
+        while len(marks) > 2 and now - marks[0][0] > 10:
+            marks.pop(0)
+        speed = (marks[-1][1] - marks[0][1]) / (marks[-1][0] - marks[0][0]) if len(marks) > 1 else 0
+        db.run("UPDATE wanted SET bytes_done=?, updated_at=? WHERE rel_path=?", (done, db.now(), rel))
+        db.set_meta("drive_speed", speed)
+        beat()
+        w = db.row("SELECT status FROM wanted WHERE rel_path=?", (rel,))
+        if not w or w["status"] == "cancelled":
+            raise Cancelled()
+
+    try:
+        copy_one(os.path.join(src, *rel.split("/")), dst, job["size"], job["mtime"], on_bytes)
+    except Cancelled:
+        if os.path.exists(dst + ".part"):
+            os.remove(dst + ".part")
+        db.run("DELETE FROM wanted WHERE rel_path=?", (rel,))
+        return True
+    db.run("DELETE FROM wanted WHERE rel_path=?", (rel,))  # done: the server's library has it now
+    db.set_meta("drive_speed", 0)
+    library.scan(data)
+    return True
+
+
+def work(data, src, device=None, once=False):
+    db.open_db(os.path.join(data, "catfin.db"))
+    if not alive(src, device):
+        print("no drive at %s" % src, file=sys.stderr)
+        return 1
+    try:
+        beat("Reading the drive")
+        n = drive.catalogue(src)
+        library.request_meta(data)
+        beat("The drive has %d files" % n)
+        print("listed %d files on the drive" % n, flush=True)
+        while alive(src, device):
+            beat()
+            job = next_job()
+            if job:
+                try:
+                    copy_job(data, src, job)
+                except OSError as e:
+                    if not alive(src, device):
+                        db.run("UPDATE wanted SET status='queued', message=? WHERE rel_path=?",
+                               ("The drive was pulled mid-copy; it carries on at the next plug-in.", job["rel_path"]))
+                        break
+                    db.run("UPDATE wanted SET status='failed', message=? WHERE rel_path=?", (str(e)[:300], job["rel_path"]))
+                continue
+            try:
+                if drive.probe_one(src):
+                    continue
+            except OSError:
+                break
+            if once:
+                break
+            time.sleep(IDLE)
+    finally:
+        db.set_meta("drive_heartbeat", 0)
+        db.set_meta("drive_speed", 0)
+        db.set_meta("drive_message", "")
+    print("drive gone or done", flush=True)
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Catfin's drive agent")
+    ap.add_argument("--config", default="/etc/catfin/config.json")
+    ap.add_argument("--data")
+    ap.add_argument("--source", help="default: <usb_mount>/<usb_source> from the config")
+    ap.add_argument("--device", help="the drive's device node; when it disappears the drive is gone")
+    ap.add_argument("--once", action="store_true", help="stop when there is nothing left to do (tests)")
+    a = ap.parse_args(argv)
+    conf = {"data": "/srv/data/catfin", "usb_mount": "/mnt/catfin-usb", "usb_source": "media"}
+    if os.path.isfile(a.config):
+        with open(a.config, encoding="utf-8") as f:
+            conf.update(json.load(f))
+    device = a.device if a.device and not a.device.endswith("/") else None
+    return work(a.data or conf["data"], a.source or os.path.join(conf["usb_mount"], conf["usb_source"]), device, a.once)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

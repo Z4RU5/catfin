@@ -1,0 +1,9 @@
+[Unit]
+Description=Catfin: fetch posters as soon as new titles turn up (the library scan or the drive agent leaves requests/meta)
+
+[Path]
+PathExists=/srv/data/catfin/requests/meta
+Unit=catfin-meta.service
+
+[Install]
+WantedBy=paths.target

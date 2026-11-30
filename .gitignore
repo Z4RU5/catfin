@@ -1,0 +1,16 @@
+# your server's address (deploy.ps1 reads it; it never goes into git)
+deploy.target
+# local settings and tools that may hold private things
+.env
+.claude/
+# Python
+__pycache__/
+*.pyc
+# local test data, databases and media
+*.db
+*.db-shm
+*.db-wal
+*.mkv
+*.mp4
+*.srt
+*.vtt

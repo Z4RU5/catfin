@@ -1,0 +1,386 @@
+"""Catfin's tests: standard library only, run on Windows or Linux without ffmpeg.
+
+  python -m unittest discover -s tests       (run in the app folder)
+"""
+import hashlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server"))
+
+import catfin  # noqa: E402
+import catfin_drive  # noqa: E402
+import catfin_meta  # noqa: E402
+import db  # noqa: E402
+import drive  # noqa: E402
+import library  # noqa: E402
+import names  # noqa: E402
+import security  # noqa: E402
+import state  # noqa: E402
+import stream  # noqa: E402
+
+
+class Names(unittest.TestCase):
+    CASES = [
+        ("Harbour.Lights.S01-S03.720p.HDTV.x264-GRP/Season 1/Harbour.Lights.S01E01.720p.HDTV.x264-GRP.mkv",
+         {"kind": "episode", "show": "Harbour Lights", "season": 1, "episode": 1}),
+        ("Paper.Moons.S02.2160p.WEB.H265.AAC/Paper.Moons.S02E05.2160p.WEB.H265.AAC.mkv",
+         {"kind": "episode", "show": "Paper Moons", "season": 2, "episode": 5}),
+        ("Glass.Garden.2007.1080p.3D.HSBS/Glass.Garden.2007.1080p.3D.HSBS.mkv",
+         {"kind": "film", "title": "Glass Garden", "year": 2007, "stereo": "sbs-half"}),
+        ("Moon Rovers Vol. 2 (2011) [1080p] [3D] [HSBS].mp4",
+         {"kind": "film", "title": "Moon Rovers Vol. 2", "year": 2011}),
+        ("Copper.Canyon.2004.1080p.BluRay.3D.FSBS.x264.mkv", {"kind": "film", "title": "Copper Canyon", "stereo": "sbs-full"}),
+        ("Little.Engines.1999.1080p.3D.mkv", {"kind": "film", "title": "Little Engines", "year": 1999, "stereo": "sbs"}),
+        ("1917.2019.1080p.mkv", {"kind": "film", "title": "1917", "year": 2019}),
+        ("Show - 1x02 - The Name.mkv", {"kind": "episode", "show": "Show", "season": 1, "episode": 2, "episode_title": "The Name"}),
+        ("My Show/Season 2/S02E01.mkv", {"kind": "episode", "show": "My Show", "season": 2, "episode": 1}),
+        ("The Office/Season 2/03 - The Fire.mkv", {"kind": "episode", "show": "The Office", "season": 2, "episode": 3}),
+    ]
+
+    def test_table(self):
+        for path, want in self.CASES:
+            got = names.classify(path)
+            for k, v in want.items():
+                self.assertEqual(got[k], v, "%s: %s" % (path, k))
+
+    def test_skipped(self):
+        for p in ("Harbour Lights/Sample/sample.mkv", "Harbour.Lights.S01E01.mkv.crdownload", "x/Harbour.Lights.S01E01.mkv.part", "Show/Show.S01E01-sample.mkv", ".hidden/a.mkv"):
+            self.assertIsNone(names.classify(p), p)
+        self.assertIsNone(names.classify("notes.txt"))
+
+
+class Meta(unittest.TestCase):
+    def test_same_title(self):
+        same = catfin_meta.same
+        self.assertTrue(same("Copper Canyon: Dust", "Copper Canyon Dust"))
+        self.assertTrue(same("Harbour Lights: Next Tide", "Harbour Lights Next Tide"))
+        self.assertFalse(same("Harbour Lights: Next Tide", "Harbour Lights"))  # another show
+        self.assertTrue(same("The Office (US)", "Office"))  # a country tag
+        self.assertTrue(same("Heist (2019)", "Heist"))  # a year
+        self.assertFalse(same("Catfin Test", "Something Else"))
+
+
+class Languages(unittest.TestCase):
+    def test_english_sound_over_a_dub_that_comes_first(self):
+        import probe
+        rus = {"index": 1, "codec_name": "eac3", "tags": {"language": "rus"}, "disposition": {"default": 1}}
+        eng = {"index": 2, "codec_name": "eac3", "tags": {"language": "eng"}}
+        self.assertIs(probe.pick_audio([rus, eng]), eng)
+        self.assertIs(probe.pick_audio([rus, {"index": 3, "tags": {"language": "heb"}}]), rus)  # no English: the default
+        self.assertEqual(probe.language_name("eng", "SDH"), "English (SDH)")
+        self.assertEqual(probe.language_name("rus", "Russian"), "Russian")
+        info = {"streams": [{"codec_type": "video", "codec_name": "h264"}, dict(rus, codec_type="audio", codec_name="aac"),
+                            dict(eng, codec_type="audio", codec_name="aac")], "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"}}
+        self.assertEqual(probe.summarize(info, ".mp4")["status"], "needs_convert")  # it would play the dub as it is
+
+
+class SoundSetting(unittest.TestCase):
+    def test_changing_the_sound_language_redoes_the_episode(self):
+        import convert
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        db.open_db(os.path.join(d, "catfin.db"))
+        info = {"audio": [{"index": 1, "codec": "eac3", "lang": "rus"}, {"index": 2, "codec": "eac3", "lang": "eng"}], "audio_pick": 2}
+        db.run("INSERT INTO files (id, item_id, rel_path, role, status, probe_json) VALUES ('f1', 'i1', 'a.mkv', 'video', 'converted', ?)",
+               (json.dumps(info),))
+        self.assertEqual(convert.repick("eng"), 0)  # English already kept
+        db.set_meta("pref_audio", "rus")  # (as Settings does before it calls repick)
+        self.assertEqual(convert.repick("rus"), 1)
+        f = db.row("SELECT status, probe_json FROM files WHERE id='f1'")
+        self.assertEqual((f["status"], json.loads(f["probe_json"])["audio_pick"]), ("needs_convert", 1))
+        db.set_meta("pref_audio", "eng")
+        convert.repick("eng")  # (back to the default for the other tests)
+
+    def test_a_shows_own_choice_and_the_fall_back(self):
+        """Set it for a show and it stays on every episode; an episode without that language falls back to
+        the Settings default (English) and the next one that has it goes back to the show's choice."""
+        import convert
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        db.open_db(os.path.join(d, "catfin.db"))
+        db.run("INSERT INTO items (id, kind, key, title, sort_title, added_at) VALUES ('show', 'show', 'show:x', 'X', 'x', 0)")
+        both = {"audio": [{"index": 1, "codec": "eac3", "lang": "rus"}, {"index": 2, "codec": "eac3", "lang": "eng"}], "audio_pick": 2}
+        english_only = {"audio": [{"index": 1, "codec": "eac3", "lang": "eng"}, {"index": 3, "codec": "eac3", "lang": "eng"}], "audio_pick": 1}
+        for n, info in ((1, both), (2, english_only), (3, both)):
+            db.run("INSERT INTO items (id, kind, parent_id, key, title, sort_title, season, episode, added_at) VALUES (?, 'episode', 'show', ?, ?, ?, 1, ?, 0)",
+                   ("e%d" % n, "ep:x|s01e%03d" % n, "X S1 E%d" % n, "x %d" % n, n))
+            db.run("INSERT INTO files (id, item_id, rel_path, role, status, probe_json) VALUES (?, ?, ?, 'video', 'converted', ?)",
+                   ("f%d" % n, "e%d" % n, "x%d.mkv" % n, json.dumps(info)))
+        self.assertEqual(convert.set_track_pref("e1", audio="rus", subs="fre"), 2)  # E1 and E3 have Russian
+        picks = {r["id"]: json.loads(r["probe_json"])["audio_pick"] for r in db.rows("SELECT id, probe_json FROM files")}
+        self.assertEqual(picks, {"f1": 1, "f2": 1, "f3": 1})  # E2 stays English (its first English track)
+        self.assertEqual(convert.track_pref("e3"), {"audio": "rus", "subs": "fre"})  # one choice for the whole show
+
+
+class Busy(unittest.TestCase):
+    def test_a_write_waits_while_another_process_writes(self):
+        """The converter must not give up with "database is locked" while the drive agent writes."""
+        import sqlite3
+        import time
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "catfin.db")
+        db.open_db(path)
+        other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        other.execute("BEGIN IMMEDIATE")  # another process holds the write lock ...
+        other.execute("INSERT INTO meta VALUES ('x', '1')")
+        threading.Timer(1.5, lambda: other.execute("COMMIT")).start()  # ... for a second and a half
+        t0 = time.monotonic()
+        db.set_meta("y", "2")  # waits instead of failing
+        self.assertGreater(time.monotonic() - t0, 1.0)
+        self.assertEqual(db.get_meta("y"), "2")
+        other.close()
+
+
+class Range(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(stream.parse_range("bytes=0-99", 1000), (0, 99))
+        self.assertEqual(stream.parse_range("bytes=100-", 1000), (100, 999))
+        self.assertEqual(stream.parse_range("bytes=-500", 1000), (500, 999))
+        self.assertEqual(stream.parse_range("bytes=900-5000", 1000), (900, 999))
+        self.assertEqual(stream.parse_range("bytes=1000-", 1000), "bad")
+        self.assertIsNone(stream.parse_range("garbage", 1000))
+        self.assertIsNone(stream.parse_range(None, 1000))
+
+
+class Owner(unittest.TestCase):
+    """A fake /proc/net/tcp: the client's socket owned by uid 0 or by uid 1000."""
+
+    def proc(self, uid):
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, "net"))
+        client, server = security.proc_forms("127.0.0.1", 50000)[0], security.proc_forms("127.0.0.1", 8098)[0]
+        with open(os.path.join(d, "net", "tcp"), "w") as f:
+            f.write("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")
+            f.write("   0: %s %s 01 00000000:00000000 00:00000000 00000000  %d        0 1 1 0\n" % (client, server, uid))
+        self.addCleanup(shutil.rmtree, d)
+        return d
+
+    def check(self, headers, uid=0, owner="me@x"):
+        return security.is_owner(headers, ("127.0.0.1", 50000), ("127.0.0.1", 8098), owner, (0,), self.proc(uid))
+
+    def test_rules(self):
+        self.assertFalse(self.check({}))
+        self.assertFalse(self.check({"Tailscale-User-Login": "other@x"}))
+        self.assertFalse(self.check({"Tailscale-User-Login": "me@x"}, uid=1000))
+        self.assertTrue(self.check({"Tailscale-User-Login": "Me@X"}))
+        self.assertFalse(self.check({"Tailscale-User-Login": "me@x"}, owner=""))
+        self.assertFalse(security.is_owner({"Tailscale-User-Login": "me@x"}, ("127.0.0.1", 1), ("127.0.0.1", 2), "me@x", (0,), "/nope"))
+
+    def test_writes(self):
+        good = {"X-Catfin": "1", "Sec-Fetch-Site": "same-origin", "Origin": "https://server.example:8446", "Host": "server.example:8446",
+                "Content-Type": "application/json"}
+        self.assertTrue(security.own_fetch(good))
+        for k, v in (("X-Catfin", None), ("Origin", "https://evil"), ("Sec-Fetch-Site", "cross-site"), ("Content-Type", "text/plain")):
+            h = dict(good)
+            if v is None:
+                del h[k]
+            else:
+                h[k] = v
+            self.assertFalse(security.own_fetch(h), k)
+
+
+class Data(unittest.TestCase):
+    def setUp(self):
+        self.data = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.data, True)
+        db.open_db(os.path.join(self.data, "catfin.db"))
+
+    def put(self, rel, n=1000):
+        p = os.path.join(self.data, "library", *rel.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(os.urandom(n))
+        return p
+
+    def ids(self):
+        return sorted(r["id"] for r in db.rows("SELECT id FROM items"))
+
+    def test_scan_stable_and_missing(self):
+        self.put("Harbour.Lights.S01/Harbour.Lights.S01E01.720p.mkv")
+        p2 = self.put("Harbour.Lights.S01/Harbour.Lights.S01E02.720p.mkv")
+        self.put("Film.2020.1080p/Film.2020.1080p.mkv")
+        library.scan(self.data, do_probe=False)
+        first = self.ids()
+        library.scan(self.data, do_probe=False)
+        self.assertEqual(first, self.ids())
+        self.assertEqual(len(first), 4)  # show, 2 episodes, film
+        ep2 = library.item_id("ep:harbour lights|s01e002")
+        state.save_progress("me", ep2, 50, 100)
+        os.remove(p2)
+        library.scan(self.data, do_probe=False)
+        self.assertEqual(db.row("SELECT missing FROM items WHERE id=?", (ep2,))["missing"], 1)
+        self.assertEqual(db.row("SELECT position FROM state WHERE item_id=?", (ep2,))["position"], 50)
+        # it comes back under another name (a converted or renamed file): the same item, the same place
+        self.put("Elsewhere/Harbour Lights - S01E02 - Something.mp4")
+        library.scan(self.data, do_probe=False)
+        self.assertEqual(db.row("SELECT missing FROM items WHERE id=?", (ep2,))["missing"], 0)
+
+    def test_state(self):
+        for i in (1, 2, 3):
+            self.put("Show.S01/Show.S01E0%d.mkv" % i)
+        self.put("Film.2020/Film.2020.mkv")
+        library.scan(self.data, do_probe=False)
+        e1, e2 = library.item_id("ep:show|s01e001"), library.item_id("ep:show|s01e002")
+        film = library.item_id("film:film|2020")
+        self.assertTrue(state.save_progress("me", e1, 91, 100)["watched"])
+        self.assertEqual(state.save_progress("me", film, 50, 100, "Phone")["watched"], False)
+        self.assertEqual(state.item_view("me", film)["position"], 50)  # another device reads the same
+        cont = state.home("me")["continue"]
+        self.assertEqual([c["id"] for c in cont].count(e2), 1)  # up next after E1
+        self.assertEqual([c["id"] for c in cont].count(film), 1)
+        self.assertEqual(state.item_view("me", e1)["next"], e2)
+        state.set_rating("me", film, 8)
+        self.assertEqual(state.item_view("me", film)["rating"], 8)
+        state.set_rating("me", film, 0)
+        self.assertEqual(state.item_view("me", film)["rating"], 0)
+        show = library.item_id("show:show")
+        state.set_watched("me", show, True)
+        self.assertEqual(state.show_view("me", show)["watched"], 3)
+
+
+class Drive(unittest.TestCase):
+    """The drive is the shelf: listed, picked, copied (resumably), cancelled, removed from the server again."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.src = os.path.join(self.root, "drive", "media")
+        self.data = os.path.join(self.root, "data")
+        os.makedirs(os.path.join(self.src, "Show.S01"))
+        os.makedirs(os.path.join(self.src, "Film.2020"))
+        self.big = os.path.join(self.src, "Show.S01", "Show.S01E01.mkv")
+        with open(self.big, "wb") as f:
+            f.write(os.urandom(9 * 1024 * 1024 + 123))
+        for rel, n in (("Show.S01/Show.S01E01.en.srt", 50), ("Show.S01/Show.S01E02.mkv", 3000),
+                       ("Show.S01/Show.S01E03.mkv.part", 10), ("Film.2020/Film.2020.mkv", 2000)):
+            with open(os.path.join(self.src, *rel.split("/")), "wb") as f:
+                f.write(os.urandom(n))
+        db.open_db(os.path.join(self.data, "catfin.db"))
+        self.e1, self.e2 = library.item_id("ep:show|s01e001"), library.item_id("ep:show|s01e002")
+        self.show, self.film = library.item_id("show:show"), library.item_id("film:film|2020")
+
+    def listing(self):
+        return sorted((os.path.relpath(os.path.join(r, n), self.src), os.stat(os.path.join(r, n)).st_mtime)
+                      for r, _, fs in os.walk(self.src) for n in fs)
+
+    def test_catalogue_get_remove(self):
+        before = self.listing()
+        self.assertEqual(drive.catalogue(self.src), 4)  # 3 videos + 1 subtitle; the unfinished .part is skipped
+        self.assertEqual(drive.where(self.e1), "drive")
+        self.assertEqual(state.home("me")["shows"][0]["total"], 2)  # browsable while only on the drive
+        self.assertEqual(drive.get(self.show, season=1)["queued"], 3)  # both episodes and the subtitle
+        self.assertEqual(drive.where(self.e2), "queued")
+        self.assertEqual(catfin_drive.work(self.data, self.src, once=True), 0)
+        self.assertEqual(drive.where(self.e1), "server")
+        self.assertEqual(drive.where(self.film), "drive")  # not picked: not copied
+        self.assertTrue(os.path.exists(os.path.join(self.data, "library", "Show.S01", "Show.S01E01.en.srt")))
+        state.save_progress("me", self.e1, 40, 100)
+        r = drive.remove(self.data, self.show)
+        self.assertEqual((r["removed"], r["kept"]), (2, 0))
+        self.assertEqual(drive.where(self.e1), "drive")
+        self.assertFalse(os.path.exists(os.path.join(self.data, "library", "Show.S01")))
+        self.assertEqual(state.item_view("me", self.e1)["position"], 40)  # the place stays
+        self.assertEqual(before, self.listing())  # the drive was never written
+
+    def test_remove_keeps_what_the_drive_lacks(self):
+        drive.catalogue(self.src)
+        drive.get(self.film)
+        catfin_drive.work(self.data, self.src, once=True)
+        os.remove(os.path.join(self.src, "Film.2020", "Film.2020.mkv"))  # deleted from the drive on another PC
+        drive.catalogue(self.src)
+        self.assertEqual(drive.remove(self.data, self.film)["kept"], 1)
+        self.assertEqual(drive.where(self.film), "server")
+
+    def test_cancel(self):
+        drive.catalogue(self.src)
+        drive.get(self.film)
+        drive.cancel(self.film)
+        self.assertEqual(drive.where(self.film), "drive")
+
+    def test_pulled_plug_carries_on(self):
+        size, mtime = os.path.getsize(self.big), os.path.getmtime(self.big)
+        dst = os.path.join(self.data, "library", "Show.S01", "Show.S01E01.mkv")
+
+        def pull(done):  # the drive is pulled after 5 MiB
+            if done > 5 * 1024 * 1024:
+                raise OSError(5, "Input/output error")
+        with self.assertRaises(OSError):
+            catfin_drive.copy_one(self.big, dst, size, mtime, pull)
+        self.assertTrue(os.path.exists(dst + ".part"))
+        self.assertFalse(os.path.exists(dst))
+        seen = []
+        catfin_drive.copy_one(self.big, dst, size, mtime, seen.append)
+        self.assertLess(seen[-1] - seen[0], 9 * 1024 * 1024)  # it carried on instead of starting over
+
+        def sha(p):
+            with open(p, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        self.assertEqual(sha(self.big), sha(dst))
+
+
+class Server(unittest.TestCase):
+    """The HTTP side in dev mode (no owner check), on a free port."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.data = tempfile.mkdtemp()
+        p = os.path.join(cls.data, "library", "Film.2020", "Film.2020.mp4")
+        os.makedirs(os.path.dirname(p))
+        with open(p, "wb") as f:
+            f.write(bytes(range(256)) * 400)
+        db.open_db(os.path.join(cls.data, "catfin.db"))
+        library.scan(cls.data, do_probe=False)
+        db.run("UPDATE files SET status='ok', mime='video/mp4'")
+        catfin.CONF.update({"data": cls.data, "dev": True})
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), catfin.Handler)
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls.base = "http://127.0.0.1:%d" % cls.httpd.server_address[1]
+        cls.fid = db.row("SELECT id FROM files")["id"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        catfin.CONF["dev"] = False
+
+    def test_range(self):
+        req = urllib.request.Request(self.base + "/media/" + self.fid, headers={"Range": "bytes=0-99"})
+        with urllib.request.urlopen(req) as r:
+            self.assertEqual(r.status, 206)
+            self.assertEqual(r.headers["Content-Range"], "bytes 0-99/%d" % (256 * 400))
+            self.assertEqual(r.read(), bytes(range(100)))
+        req = urllib.request.Request(self.base + "/media/" + self.fid, headers={"Range": "bytes=999999-"})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req)
+        self.assertEqual(e.exception.code, 416)
+
+    def test_not_dev_is_refused(self):
+        catfin.CONF["dev"] = False
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(self.base + "/api/home")
+            self.assertEqual(e.exception.code, 403)
+        finally:
+            catfin.CONF["dev"] = True
+
+    def test_home_and_bad_ids(self):
+        with urllib.request.urlopen(self.base + "/api/home") as r:
+            self.assertEqual(len(json.load(r)["films"]), 1)
+        for path in ("/media/../catfin.db", "/media/zz", "/subs/" + self.fid + "/../../x.vtt"):
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(self.base + path)
+            self.assertEqual(e.exception.code, 404, path)
+
+
+if __name__ == "__main__":
+    unittest.main()

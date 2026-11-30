@@ -1,0 +1,11 @@
+[Unit]
+Description=Catfin: the USB drive mounted read-only at /mnt/catfin-usb (while catfin-drive.service needs it)
+# its own unit, so the drive is mounted before catfin-drive.service builds its sandbox (a mount made from inside
+# that service's start did not show up in its sandbox); it is stopped, and the drive unmounted, when nothing needs it
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/catfin/system/usb-mount.sh
+ExecStop=/opt/catfin/system/usb-umount.sh

@@ -1,0 +1,5 @@
+# Catfin's media drive: when it is plugged in, GNOME leaves it alone (UDISKS_IGNORE: no read-write automount) and
+# catfin-drive.service mounts it read-only, lists it and copies what was picked. setup.sh fills in the UUID from
+# /etc/catfin/usb.env and installs this as /etc/udev/rules.d/99-catfin-usb.rules (the UUID is never in the repo).
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_FS_UUID}=="@UUID@", ENV{UDISKS_IGNORE}="1", TAG+="systemd", ENV{SYSTEMD_WANTS}+="catfin-drive.service"
+ACTION=="change", SUBSYSTEM=="block", ENV{ID_FS_UUID}=="@UUID@", ENV{UDISKS_IGNORE}="1"

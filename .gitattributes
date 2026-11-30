@@ -1,0 +1,4 @@
+# the server is Linux: shell scripts, units and Python keep Unix line endings on every checkout
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.png binary

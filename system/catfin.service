@@ -1,0 +1,44 @@
+[Unit]
+Description=Catfin: a media server for your own series and films (owner only, behind tailscale serve)
+After=network-online.target
+Wants=network-online.target
+# the library and the state are on the data disk: never start on an empty folder if that disk is missing
+RequiresMountsFor=/srv/data
+
+[Service]
+User=catfin
+Group=catfin
+ExecStart=/usr/bin/python3 /opt/catfin/server/catfin.py --config /etc/catfin/config.json
+Restart=always
+RestartSec=3
+# conversions run as ffmpeg children under nice 15, so playback and the other services come first
+# /proc stays visible: the owner check reads /proc/net/tcp to see that tailscaled (root) is on the other end
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/catfin
+ReadWritePaths=/srv/data/catfin
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+UMask=0027
+MemoryMax=1G
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target
