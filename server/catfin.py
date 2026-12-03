@@ -64,6 +64,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # journald gets errors only
         pass
 
+    def finish(self):
+        # each connection has a thread of its own, which ends here: its database connection goes with it
+        try:
+            super().finish()
+        finally:
+            db.close()
+
     # --- who
     def user(self):
         """The owner's login, or None (then the answer is 403)."""

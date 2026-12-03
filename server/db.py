@@ -75,6 +75,19 @@ def conn():
     return c
 
 
+def close():
+    """Closes this thread's connection. A thread that ends must call it: Python 3.14 frees a finished thread's
+    connection only at the garbage collector's rare full pass, and the open files piled up until the server could
+    open nothing."""
+    c = getattr(_local, "c", None)
+    _local.c = None
+    if c is not None:
+        try:
+            c.close()
+        except sqlite3.Error:
+            pass
+
+
 # Several processes share the database (the server with its converter, the drive agent, the pictures job). SQLite
 # lets one write at a time; a statement that still finds it busy after the busy timeout, or that SQLite refuses at
 # once (a stale read snapshot), is tried again here for up to a minute instead of failing (otherwise the converter

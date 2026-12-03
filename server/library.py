@@ -164,5 +164,11 @@ def probe_new(data):
 def scan_in_background(data):
     if _scan_lock.locked():
         return False
-    threading.Thread(target=scan, args=(data,), daemon=True, name="scan").start()
+    def go():
+        try:
+            scan(data)
+        finally:
+            db.close()  # the thread ends here
+
+    threading.Thread(target=go, daemon=True, name="scan").start()
     return True

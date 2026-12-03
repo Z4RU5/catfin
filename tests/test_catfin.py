@@ -7,9 +7,11 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -363,6 +365,40 @@ class Server(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(req)
         self.assertEqual(e.exception.code, 416)
+
+    def test_request_threads_close_their_database(self):
+        # every request runs on a thread of its own, and Python 3.14 frees a finished thread's connection only at the
+        # garbage collector's rare full pass: left open, they used up the process's files and every request was refused
+        made, real = [], sqlite3.connect
+
+        def spy(*a, **k):
+            c = real(*a, **k)
+            made.append(c)
+            return c
+
+        db.sqlite3.connect = spy
+        try:
+            for _ in range(5):
+                with urllib.request.urlopen(self.base + "/api/home") as r:
+                    r.read()
+        finally:
+            db.sqlite3.connect = real
+        self.assertGreaterEqual(len(made), 5)
+
+        def still_open():
+            n = 0
+            for c in made:
+                try:
+                    c.execute("SELECT 1")
+                except sqlite3.ProgrammingError:
+                    continue  # closed
+                n += 1
+            return n
+
+        deadline = time.monotonic() + 5
+        while still_open() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(still_open(), 0)
 
     def test_not_dev_is_refused(self):
         catfin.CONF["dev"] = False
