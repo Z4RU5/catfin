@@ -26,6 +26,7 @@ import drive  # noqa: E402
 import library  # noqa: E402
 import names  # noqa: E402
 import security  # noqa: E402
+import segments  # noqa: E402
 import state  # noqa: E402
 import stream  # noqa: E402
 
@@ -248,6 +249,152 @@ class Data(unittest.TestCase):
         show = library.item_id("show:show")
         state.set_watched("me", show, True)
         self.assertEqual(state.show_view("me", show)["watched"], 3)
+
+    def test_newest_place_wins(self):
+        """A phone left open in the background must not drag the place back to where it was before the computer."""
+        self.put("Film.2020/Film.2020.mkv")
+        library.scan(self.data, do_probe=False)
+        film = library.item_id("film:film|2020")
+        from unittest import mock
+        clock = iter(range(1000, 2000))  # every save a moment later (a coarse clock can give two saves the same time)
+        self.enterContext(mock.patch.object(db, "now", lambda: float(next(clock))))
+        phone, computer = "Phone#aaa", "Desktop#bbb"
+        seen = state.item_view("me", film)["updated_at"] or 0   # both open the film with nothing saved yet
+        p1 = state.save_progress("me", film, 600, 3000, phone, seen)
+        self.assertNotIn("stale", p1)
+        self.assertEqual(state.save_progress("me", film, 605, 3000, phone, seen)["watched"], False)  # its own: kept
+        v = state.item_view("me", film)                          # the computer opens it later, at the phone's place
+        self.assertEqual((v["position"], v["device"]), (605, phone))
+        c = state.save_progress("me", film, 1500, 3000, computer, v["updated_at"])
+        self.assertNotIn("stale", c)
+        late = state.save_progress("me", film, 610, 3000, phone, p1["updated_at"])  # the phone again, from its old place
+        self.assertTrue(late["stale"])
+        self.assertEqual((late["position"], late["device"]), (1500, computer))
+        self.assertEqual(state.item_view("me", film)["position"], 1500)  # not dragged back
+        moved = state.save_progress("me", film, 1495, 3000, phone, late["updated_at"])  # having moved there: kept
+        self.assertNotIn("stale", moved)
+        self.assertEqual(state.item_view("me", film)["position"], 1495)
+        self.assertNotIn("stale", state.save_progress("me", film, 20, 3000, "Desktop"))  # no base (older pages): kept
+
+
+class Segments(unittest.TestCase):
+    """Skip intro / skip recap: the online times, the intro found in the files' own sound, and the two together."""
+
+    def setUp(self):
+        self.data = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.data, True)
+        db.open_db(os.path.join(self.data, "catfin.db"))
+
+    def test_combine(self):
+        def c(local_intro, net, duration=None):
+            return segments.combine({"intro": local_intro} if local_intro else None, net, duration)
+        # the usual: the local intro wins, the online recap is moved by the same few seconds and runs into the intro
+        self.assertEqual(c([62.4, 151.4], {"intro": [58, 150], "recap": [0, 56.3]}),
+                         {"intro": [62.4, 151.4], "recap": [0.0, 62.4]})
+        # one episode shares only the end of the theme with the others (talk over its start): the online intro,
+        # lined up by the end that agrees, gives the whole intro
+        self.assertEqual(c([121.6, 165.0], {"intro": [72.3, 165.4], "recap": [0, 69.0]}),
+                         {"intro": [71.9, 165.0], "recap": [0.0, 71.9]})
+        self.assertEqual(c(None, {"intro": [44, 130], "recap": [1, 41]}), {"intro": [44, 130], "recap": [0.0, 44]})
+        self.assertEqual(c([30, 90], None), {"intro": [30, 90]})
+        # a scene between the recap and the intro stays: the recap ends where it ends
+        self.assertEqual(c([150, 250], {"intro": [150, 250], "recap": [0, 60]}), {"intro": [150, 250], "recap": [0, 60]})
+        # an online intro a few seconds too long at one end is just sloppy: the local intro stands as it is
+        self.assertEqual(c([51.2, 139.7], {"intro": [47.9, 145.6], "recap": [0, 45.0]}),
+                         {"intro": [51.2, 139.7], "recap": [0.0, 51.2]})
+        # a "recap" in the middle of an episode is a wrong submission
+        self.assertEqual(c(None, {"intro": [0, 18.2], "recap": [75, 230]}), {"intro": [0, 18.2]})
+        # online times from a very different cut: only the local intro
+        self.assertEqual(c([200, 300], {"intro": [100, 200], "recap": [0, 98]}), {"intro": [200, 300]})
+        self.assertEqual(c(None, None), {})
+
+    def test_combine_credits(self):
+        c = segments.combine
+        # the closing music found in the file wins over the online time (which can fall in the last scene)
+        self.assertEqual(c({"credits": [2611.4, 2660.0]}, {"credits": [2607.0, None], "duration": 2679.0}, 2668.5),
+                         {"credits": [2611.4, 2660.0]})
+        # online only: lined up by the two files' lengths (credits sit at the end), running to the end
+        self.assertEqual(c(None, {"credits": [2504.4, None], "duration": 2579.0}, 2570.4), {"credits": [2495.8, 2570.4]})
+        # files of very different lengths: not moved
+        self.assertEqual(c(None, {"credits": [2900.0, None], "duration": 2000.0}, 3000.0), {"credits": [2900.0, 3000.0]})
+        # credits in the middle of an episode, or after its end: wrong
+        self.assertEqual(c(None, {"credits": [600.0, None], "duration": 3000.0}, 3000.0), {})
+        self.assertEqual(c(None, {"credits": [3100.0, None], "duration": 3000.0}, 3000.0), {})
+        # no length known: online credits can't be placed
+        self.assertEqual(c(None, {"credits": [2900.0, None]}), {})
+
+    def test_rows_from_before_the_credits(self):
+        """Rows saved when only the intro was looked for held its plain list."""
+        db.run("INSERT INTO segments (item_id, local, local_tried, local_at, result) VALUES ('x', '[100.0, 203.0]', '[\"y\"]', 1, '{}')")
+        local, tried = segments._found(segments.get_row("x"))
+        self.assertEqual((local, tried), ({"intro": [100.0, 203.0]}, {"intro": ["y"]}))
+
+    def test_the_shared_theme_is_found(self):
+        import random
+        rnd = random.Random(7)
+        noise = lambda n: [rnd.getrandbits(32) for _ in range(n)]  # noqa: E731
+        theme = noise(830)                                       # ~103 s
+        a = noise(900) + theme + noise(1500)                     # starts at ~111.4 s
+        b_theme = [v ^ (1 << rnd.randrange(32)) if i % 3 else v for i, v in enumerate(theme)]  # a little different
+        b_theme[400:415] = noise(15)                             # and a 2 s sound effect over it
+        b = noise(760) + b_theme + noise(1500)                   # starts at ~94.1 s
+        (sa, ea), (sb, eb) = segments.shared(a, b)
+        P = segments.POINT
+        self.assertAlmostEqual(sa, 900 * P, delta=0.5)
+        self.assertAlmostEqual(ea, 1730 * P, delta=0.5)
+        self.assertAlmostEqual(sb, 760 * P, delta=0.5)
+        self.assertAlmostEqual(eb - sb, ea - sa, delta=0.2)
+        self.assertIsNone(segments.shared(noise(3000), noise(3000)))  # nothing in common
+
+    def test_run_and_the_player_view(self):
+        for i in (1, 2, 3):
+            p = os.path.join(self.data, "library", "Show.S01", "Show.S01E0%d.mkv" % i)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(os.urandom(100))
+        library.scan(self.data, do_probe=False)
+        show = library.item_id("show:show")
+        e1, e2, e3 = (library.item_id("ep:show|s01e00%d" % i) for i in (1, 2, 3))
+        db.run("UPDATE items SET meta_json=? WHERE id=?", (json.dumps({"imdb": "tt0000001"}), show))
+        db.run("UPDATE files SET duration=3000")
+        self.assertTrue(segments.wanted())
+        asked = []
+
+        def get(url):
+            asked.append(url)
+            if "episode=3" in url:
+                return None  # nothing submitted for this one
+            return {"intro": [{"start_ms": 100000, "end_ms": 203000}], "recap": [{"start_ms": None, "end_ms": 98000}],
+                    "credits": [{"start_ms": 2950000, "end_ms": None}], "group_duration_ms": 3005000}
+        import random
+        from unittest import mock
+        rnd = random.Random(3)
+        theme = [rnd.getrandbits(32) for _ in range(830)]
+        closing = [rnd.getrandbits(32) for _ in range(400)]  # ~50 s of closing music
+        starts = {"1": 850, "2": 820, "3": 900}  # where the theme starts in each episode, in points
+        after = {"1": 120, "2": 0, "3": 80}      # what follows the closing music, in points
+
+        def sound(path, seconds, end=False):  # the made-up sound of Show.S01E0<n>.mkv, its start or its end
+            noise = lambda n: [rnd.getrandbits(32) for _ in range(n)]  # noqa: E731
+            if end:
+                return noise(int(seconds / segments.POINT) - 400 - after[path[-5]]) + closing + noise(after[path[-5]])
+            return noise(starts[path[-5]]) + theme + noise(2000)
+        with mock.patch.object(segments, "fingerprint", sound):
+            segments.run(self.data, get)
+        self.assertEqual(len(asked), 3)
+        self.assertIn("imdb_id=tt0000001&season=1&episode=1&details=true&duration_ms=3000000", asked[0])
+        P = segments.POINT
+        v1 = state.item_view("me", e1)["segments"]
+        self.assertAlmostEqual(v1["intro"][0], 850 * P, delta=0.3)
+        self.assertEqual(v1["recap"], [0.0, v1["intro"][0]])     # moved onto this file and running into the intro
+        self.assertAlmostEqual(v1["credits"][0], 3000 - (520 * P), delta=0.5)  # 2935.6: the sound's, not online's 2945
+        v3 = state.item_view("me", e3)["segments"]                # nothing online: what the sound shows alone
+        self.assertAlmostEqual(v3["intro"][0], 900 * P, delta=0.3)
+        self.assertAlmostEqual(v3["credits"][0], 3000 - (480 * P), delta=0.5)
+        self.assertNotIn("recap", v3)
+        self.assertIn("intro", state.item_view("me", e2)["segments"])
+        self.assertFalse(segments.wanted())
+        segments.run(self.data, lambda url: self.fail("asked again too soon"))  # nothing new: nothing asked or redone
 
 
 class Drive(unittest.TestCase):

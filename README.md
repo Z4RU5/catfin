@@ -15,6 +15,11 @@ that installs to a phone's home screen from Chrome; nothing comes from an app st
   a Continue watching row that shows the frame where you stopped, your own 1-to-5-star ratings.
 - **Its own player:** double tap left or right for 10 seconds (more taps add up), 10 s and 30 s skips both ways, a
   seek bar, one Audio & subtitles panel, next episode, lock-screen controls. On a phone a video opens in landscape.
+- **Skip recap, Skip intro, and the next episode at the credits.** A button while the recap or intro plays (a recap
+  that runs straight into the intro is skipped with it in one tap); when the credits start, a card counts down to the
+  next episode, with Watch credits to stay. Where they are comes from [TheIntroDB](https://theintrodb.org) and from
+  the episodes themselves: the opening theme and the closing music sound the same in every episode of a season, so
+  their audio fingerprints (Chromaprint, in ffmpeg) find them to the second in your own files (`server/segments.py`).
 - **Soundtrack and subtitles per show.** Defaults in Settings (for example English, no subtitles); what you pick in
   the player is kept for the whole show, falling back to the defaults on an episode that lacks that language.
 - **Converted once, never live.** What a browser can't play (MKV, E-AC-3 / AC-3 / DTS sound) becomes an MP4 with AAC
@@ -25,7 +30,8 @@ that installs to a phone's home screen from Chrome; nothing comes from an app st
   server's copy away again. The drive is never written to.
 - **Downloads to the phone**, to watch offline; the place you reach offline is sent back when you are online again.
 - **Posters, stills, descriptions and ratings** (IMDb, Rotten Tomatoes) from open sources that need no account or API
-  key: TVmaze, IMDb's public rating files and title lookup, Wikidata and Wikipedia. Only the server fetches them; your
+  key: TVmaze, IMDb's public rating files and title lookup, Wikidata and Wikipedia (and TheIntroDB for the skip
+  buttons). Only the server fetches them; your
   phone only ever talks to your server.
 
 ## How it is built

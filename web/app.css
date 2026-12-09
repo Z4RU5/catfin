@@ -312,6 +312,13 @@ body.playing { background: #000; overflow: hidden; }
 .player .card-next .n { font-weight: 700; margin-top: 2px; }
 .player .card-next .btns { display: flex; gap: 8px; margin-top: 12px; }
 .player .card-next .btn { height: 38px; padding: 0 14px; font-size: 14px; flex: 1; }
+/* Skip recap / Skip intro: stays while that part plays, controls shown or not; sits above the controls when they show */
+.player .skipseg { position: absolute; right: 16px; bottom: 112px; display: inline-flex; align-items: center; gap: 8px; height: 46px;
+  padding: 0 20px; border-radius: 23px; background: #fff; color: #0a0a0b; font-weight: 700; font-size: 15px; box-shadow: 0 6px 28px #0009;
+  transition: bottom .3s var(--ease), transform .15s var(--ease); animation: fade .3s var(--ease); }
+.player .skipseg .i { width: 20px; height: 20px; }
+.player .skipseg:active { transform: scale(.96); }
+.player.hide .skipseg { bottom: calc(24px + env(safe-area-inset-bottom)); }
 .player .menu { position: absolute; right: 14px; bottom: 96px; background: #18181bf2; border-radius: 10px; padding: 6px; min-width: 190px; box-shadow: 0 10px 40px #000a; }
 .player .menu button { display: flex; width: 100%; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 6px; font-size: 14px; text-align: left; }
 .player .menu button:hover { background: #ffffff12; }

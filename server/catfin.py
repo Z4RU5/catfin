@@ -256,7 +256,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.api(drive.remove(CONF["data"], iid, season))
             if path == "/api/progress":
                 return self.api(state.save_progress(user, iid, float(body.get("position") or 0), body.get("duration"),
-                                                    str(body.get("device") or "")))
+                                                    str(body.get("device") or ""), body.get("base")))
             if path == "/api/watched":
                 return self.api(state.set_watched(user, iid, bool(body.get("watched"))))
             if path == "/api/rating":

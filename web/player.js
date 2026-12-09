@@ -1,9 +1,10 @@
 // Catfin's player: its own controls over one <video> that is reused from episode to episode.
 // Tap: show or hide the controls (a mouse click plays and pauses). Double tap on the left or right: 10 s back or
 // forward, and more taps add up, as on YouTube. Buttons: 10 s back and forward, 30 s ahead (intros), subtitles,
-// next episode, full screen. Keys: space/K, ←/→ or J/L (10 s), S (30 s), F, N, M, C.
+// next episode, full screen; "Skip recap" / "Skip intro" while one plays. Keys: space/K, ←/→ or J/L (10 s), S (30 s), F, N, M, C.
 // Resumes by itself 5 s before where you were, saves the place every 5 s and at once on pause, seek and leaving,
-// marks watched at 90 % (the server decides) and at the end, and counts down 10 s to the next episode.
+// marks watched at 90 % (the server decides) and at the end, and counts down 10 s to the next episode when the credits start (or at the end). When another
+// device has moved on meanwhile (this page was left open in the background), it carries on from there.
 'use strict';
 
 window.Player = (() => {
@@ -16,6 +17,12 @@ window.Player = (() => {
   let saveTimer = null, hideTimer = null, countdown = null;
   let ready = false, lastSaved = -1, dragging = false;
   let fullByUs = false;  // full screen asked for only to turn the screen (see turn()); leaving it leaves the player
+  // Several devices, one place: `base` is the server's time of the place this player last knew. A save made after
+  // another device moved on is refused by the server, which sends the newer place back (adopt()). This page is
+  // `me` (its kind of device plus a per-page id), so it never loses to its own saves.
+  let base = null;
+  const PAGE = Math.random().toString(36).slice(2, 8);
+  const me = () => Catfin.device() + '#' + PAGE;
 
   function canPlay(file) {
     if (!file || !file.vcodec) return false;
@@ -47,6 +54,7 @@ window.Player = (() => {
       '<button class="pbtn" data-act="next" aria-label="Next episode" hidden>' + I('next') + '</button>' +
       '<button class="pbtn" data-act="fs" aria-label="' + (matchMedia('(pointer: coarse)').matches ? 'Turn the screen' : 'Full screen') + '">' +
       I('full') + '</button></div></div></div>' +
+      '<button class="skipseg" data-act="skipseg" hidden></button>' +
       '<div class="notice" hidden></div></div>';
     root = view.querySelector('.player');
     video = root.querySelector('video');
@@ -59,7 +67,7 @@ window.Player = (() => {
     video.addEventListener('loadedmetadata', onMeta);
     video.addEventListener('timeupdate', paintTime);
     video.addEventListener('progress', paintTime);
-    video.addEventListener('play', () => { paintPlay(); hideCard(); wake(); });
+    video.addEventListener('play', () => { paintPlay(); if (!root.querySelector('.card-next.credits')) hideCard(); wake(); });
     video.addEventListener('pause', () => { paintPlay(); save(); wake(); });
     video.addEventListener('seeked', () => save());
     video.addEventListener('waiting', () => { root.querySelector('.spinner').hidden = false; });
@@ -93,9 +101,11 @@ window.Player = (() => {
     local = window.Offline.ready(id);  // downloaded to this device: played from here, online or not
     try {
       item = await Catfin.get('/api/item/' + id);  // fresh from the server: another device may have moved on
+      base = item.updated_at || 0;
     } catch (e) {
       if (!(e instanceof Catfin.NoNetwork) || !local) throw e;
       item = fromDownload(local);
+      base = null;  // the server's place is unknown: this device's saves count when they reach it
     }
     if (local && local.position > (item.position || 0) && !navigator.onLine) item.position = local.position;
     if (local && item.next && !window.Offline.ready(item.next) && !navigator.onLine) item.next = null;
@@ -105,6 +115,9 @@ window.Player = (() => {
     document.title = (isEp ? item.show.title + ' ' + Catfin.epLabel(item) : item.title) + ' · Catfin';
     root.querySelector('[data-act=next]').hidden = !item.next;
     hideCard();
+    skipShown = null;
+    creditsOff = false;
+    root.querySelector('.skipseg').hidden = true;
     mediaSession();
     const notice = root.querySelector('.notice');
     notice.hidden = true;
@@ -238,7 +251,7 @@ window.Player = (() => {
     if (!stay) hideTimer = setTimeout(hideUi, root.querySelector('.menu:not(.out)') ? 6000 : 3500);
   }
   function hideUi() {
-    if (!root || dragging || !root.querySelector('.notice').hidden || root.querySelector('.card-next')) return;
+    if (!root || dragging || !root.querySelector('.notice').hidden || root.querySelector('.card-next:not(.credits)')) return;
     closeMenu();
     root.classList.add('hide');
   }
@@ -306,6 +319,36 @@ window.Player = (() => {
     for (let i = 0; i < video.buffered.length; i++) if (video.buffered.start(i) <= t + 1) buf = Math.max(buf, video.buffered.end(i));
     root.querySelector('.seek .buf').style.width = (d ? (buf / d) * 100 : 0) + '%';
     root.querySelector('.seek').setAttribute('aria-valuetext', Catfin.clock(t) + ' of ' + Catfin.clock(d));
+    paintSkip(t);
+    atCredits(t);
+  }
+
+  // ---------- Skip recap / Skip intro (the server knows where they are: server/segments.py)
+  // A recap that runs straight into the intro is skipped together with it: one tap and the episode starts.
+  function skipTarget(t) {
+    const s = (item && item.segments) || {};
+    const r = s.recap, i = s.intro;
+    if (r && t >= r[0] && t < r[1] - 1) {
+      return i && i[0] - r[1] < 3 && i[1] > r[1] ? { to: i[1], label: 'Skip recap and intro' } : { to: r[1], label: 'Skip recap' };
+    }
+    if (i && t >= i[0] && t < i[1] - 1) return { to: i[1], label: 'Skip intro' };
+    return null;
+  }
+  let skipShown = '';
+  function paintSkip(t) {
+    const b = root.querySelector('.skipseg');
+    const s = video.getAttribute('src') && skipTarget(t);
+    const label = s ? s.label : '';
+    if (label === skipShown) return;
+    skipShown = label;
+    b.hidden = !s;
+    if (s) b.innerHTML = Catfin.esc(s.label) + I('skip');
+  }
+  function skipSegment() {
+    const s = skipTarget(video.currentTime || 0);
+    if (!s) return;
+    video.currentTime = Math.min(s.to, (video.duration || s.to) - 0.5);
+    paintSkip(video.currentTime);
   }
 
   // ---------- subtitles
@@ -420,14 +463,39 @@ window.Player = (() => {
     const pos = video.currentTime;
     if (Math.abs(pos - lastSaved) < 1 && !keepalive) return;
     lastSaved = pos;
-    const body = { item: item.id, position: pos, duration: video.duration, device: Catfin.device() };
-    window.Offline.savePosition(item.id, pos, video.duration, pos >= 0.9 * video.duration);
+    const it = item;
+    const body = { item: it.id, position: pos, duration: video.duration, device: me(), base };
+    window.Offline.savePosition(it.id, pos, video.duration, pos >= 0.9 * video.duration);
     try {
       const r = await Catfin.post('/api/progress', body, keepalive);
-      if (item) item.watched = r.watched;
+      if (item !== it) return;  // moved on to another episode meanwhile
+      if (r.stale) return adopt(r);
+      item.watched = r.watched;
+      if (r.updated_at && !(base > r.updated_at)) base = r.updated_at;
     } catch (e) {
       if (e instanceof Catfin.NoNetwork) window.Offline.queue(body);  // sent when the network is back
     }
+  }
+
+  // Another device saved a newer place (r: the server's place): carry on from there, unless it's the same spot.
+  function adopt(r) {
+    base = r.updated_at;
+    item.watched = r.watched;
+    if (r.watched || !(r.position > 30) || Math.abs(r.position - video.currentTime) < 10) return;
+    video.currentTime = Math.max(0, r.position - 5);
+    lastSaved = video.currentTime;
+    const kind = String(r.device || '').split('#')[0];
+    const where = { Phone: 'your phone', Desktop: 'your computer', Linux: 'the computer', 'VR headset': 'the headset' }[kind];
+    Catfin.toast('Picked up where you left off' + (where ? ' on ' + where : ''), 4000);
+  }
+
+  // Back to this page (the phone taken out again): has another device moved on in the meantime?
+  async function catchUp() {
+    if (!item || !ready || base === null) return;
+    const it = item;
+    let r;
+    try { r = await Catfin.get('/api/item/' + it.id); } catch (_) { return; }
+    if (item === it && r.updated_at > base && r.device !== me()) adopt(r);
   }
 
   // an item built from a download alone (no network): enough to play it and to count down to a downloaded next one
@@ -435,7 +503,7 @@ window.Player = (() => {
     const nx = d.next && window.Offline.ready(d.next);
     return { id: d.id, kind: d.kind, title: d.title, show: d.show, season: d.season, episode: d.episode,
       episode_title: d.episode_title, year: d.year, duration: d.duration, position: d.position || 0, watched: !!d.watched,
-      where: 'phone', next: nx ? nx.id : null,
+      segments: d.segments || {}, where: 'phone', next: nx ? nx.id : null,
       next_brief: nx ? { season: nx.season, episode: nx.episode, episode_title: nx.episode_title, art: {} } : null };
   }
 
@@ -445,19 +513,41 @@ window.Player = (() => {
     save(true);
     show(true);
     if (!item.next) return;
+    if (!root.querySelector('.card-next.credits')) nextCard(false);  // (a card from the credits just counts on)
+  }
+
+  // The card with the next episode, counting down 10 s: at the end, or as the credits start (server/segments.py
+  // knows where); at the credits it counts only while the video plays, and "Watch credits" puts it away for this
+  // episode (the end brings it back).
+  function nextCard(credits) {
+    hideCard();
     const nb = item.next_brief || {};
     let left = 10;
     const card = document.createElement('div');
-    card.className = 'card-next';
+    card.className = 'card-next' + (credits ? ' credits' : '');
     const pic = Catfin.stillOf(nb);
     card.innerHTML = (pic ? '<img src="' + Catfin.esc(pic) + '" alt="">' : '') + '<div class="c"><div class="k">Next in ' + left + ' s</div>' +
       '<div class="n">' + Catfin.esc(Catfin.epLabel(nb)) + (nb.episode_title ? ' · ' + Catfin.esc(nb.episode_title) : '') + '</div>' +
-      '<div class="btns"><button class="btn main" data-act="next">' + I('play') + 'Play now</button><button class="btn" data-act="cancel">Cancel</button></div></div>';
+      '<div class="btns"><button class="btn main" data-act="next">' + I('play') + 'Play now</button>' +
+      (credits ? '<button class="btn" data-act="credits">Watch credits</button>' : '<button class="btn" data-act="cancel">Cancel</button>') + '</div></div>';
     root.appendChild(card);
     countdown = setInterval(() => {
+      if (credits && video.paused && !video.ended) return;
       left -= 1;
       if (left <= 0) { clearCountdown(); next(); } else card.querySelector('.k').textContent = 'Next in ' + left + ' s';
     }, 1000);
+  }
+  let creditsOff = false;  // "Watch credits" was chosen for this episode
+  function atCredits(t) {
+    const c = item && item.segments && item.segments.credits;
+    if (!c || !item.next) return;
+    const card = root.querySelector('.card-next');
+    if (t < c[0] - 1) {  // before the credits (or back from them): no card, and it may come again
+      creditsOff = false;
+      if (card && card.classList.contains('credits')) hideCard();
+      return;
+    }
+    if (!creditsOff && !card && !video.paused && !video.ended) nextCard(true);
   }
   function clearCountdown() { clearInterval(countdown); countdown = null; }
   function hideCard() { clearCountdown(); if (root) root.querySelectorAll('.card-next, .menu').forEach((c) => c.remove()); }
@@ -534,11 +624,13 @@ window.Player = (() => {
     else if (a === 'b30') jump(-30, 0);
     else if (a === 'next') next();
     else if (a === 'cancel') hideCard();
+    else if (a === 'credits') { creditsOff = true; hideCard(); }
     else if (a === 'fs') fullscreen();
     else if (a === 'cc') ccMenu();
     else if (a === 'mute') video.muted = !video.muted;
     else if (a === 'try') start();
     else if (a === 'get') getOntoServer();
+    else if (a === 'skipseg') return skipSegment();  // straight on with the episode: the controls stay as they were
     if (a !== 'cc' && a !== 'back') wake();
   }
 
@@ -571,7 +663,8 @@ window.Player = (() => {
     wake();
   });
   window.addEventListener('pagehide', () => save(true));
-  document.addEventListener('visibilitychange', () => { if (document.hidden) save(true); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) save(true); else catchUp(); });
+  window.addEventListener('online', catchUp);
 
   function stop() {
     if (!video) return;

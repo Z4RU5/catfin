@@ -7,6 +7,7 @@ import convert
 import db
 import drive
 import probe
+import segments
 
 WATCHED_AT = 0.90     # this share of the duration counts as watched
 MIN_RESUME = 30       # seconds: less than this isn't worth resuming
@@ -25,13 +26,21 @@ def item(iid):
     return db.row("SELECT * FROM items WHERE id=?", (iid,))
 
 
-def save_progress(user, iid, position, duration, device=None):
+def save_progress(user, iid, position, duration, device=None, base=None):
+    """`base` is the updated_at this player last knew. If another player saved after that, this save is old news (a
+    phone left open in the background, or a save queued offline): it is not kept, and the newer place is sent back
+    so the player can move there. The same player (same `device`, which carries a per-page id) never loses to itself."""
     it = item(iid)
     if not it or it["kind"] not in ("episode", "film"):
         raise KeyError(iid)
     position = max(0.0, float(position))
     duration = float(duration) if duration else None
+    device = (device or "")[:60]
+    t = db.now()
     old = _state(user, iid)
+    if base is not None and old and old["updated_at"] > float(base) and old["device"] != device:
+        return {"stale": True, "position": old["position"], "watched": bool(old["watched"]),
+                "updated_at": old["updated_at"], "device": old["device"]}
     watched = 1 if (duration and position >= WATCHED_AT * duration) else (old["watched"] if old else 0)
     newly = watched and not (old and old["watched"])
     db.run("""INSERT INTO state (user, item_id, position, duration, watched, watched_at, updated_at, device)
@@ -40,8 +49,8 @@ def save_progress(user, iid, position, duration, device=None):
                 duration=COALESCE(excluded.duration, state.duration), watched=excluded.watched,
                 watched_at=CASE WHEN ? THEN excluded.watched_at ELSE state.watched_at END,
                 updated_at=excluded.updated_at, device=excluded.device""",
-           (user, iid, position, duration, watched, db.now() if newly else None, db.now(), (device or "")[:60], 1 if newly else 0))
-    return {"watched": bool(watched)}
+           (user, iid, position, duration, watched, db.now() if newly else None, t, device, 1 if newly else 0))
+    return {"watched": bool(watched), "updated_at": t}
 
 
 def set_watched(user, iid, watched):
@@ -143,7 +152,7 @@ def _brief(user, it):
            "episode_title": it["episode_title"], "year": it["year"], "stereo": it["stereo"],
            "duration": st.get("duration") or f.get("duration") or d.get("duration"),
            "position": st.get("position", 0), "watched": bool(st.get("watched")), "updated_at": st.get("updated_at"),
-           "rating": _rating(user, it["id"]), "status": f.get("status"), "where": where,
+           "device": st.get("device"), "rating": _rating(user, it["id"]), "status": f.get("status"), "where": where,
            "file_id": f.get("id"), "size": f.get("size") or d.get("size"), "mime": f.get("mime")}
     out.update(info(it))
     if where in ("copying", "queued", "failed"):
@@ -174,6 +183,7 @@ def item_view(user, iid):
     prev, nxt = neighbours(it)
     out = _brief(user, it)
     out.update({"file": _file_view(main_file(iid)), "prev": prev, "next": nxt, "drive_connected": drive.connected(),
+                "segments": segments.view(iid),  # where the recap and the intro are, for the skip button
                 "next_brief": _brief(user, item(nxt)) if nxt else None})
     if it["kind"] == "episode":
         show = item(it["parent_id"])

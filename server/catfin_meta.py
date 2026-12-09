@@ -8,6 +8,7 @@ to the internet, and a phone never does: every picture is saved on the server an
   Films    IMDb's suggestion lookup (poster, IMDb id), Wikidata (Wikipedia article, genres, Rotten Tomatoes score),
            Wikipedia (the description); the background is a frame from the film itself (the left eye of a 3D one)
   Ratings  IMDb's own rating files (datasets.imdbws.com, for personal use), refreshed weekly: shows, films, episodes
+  Intros   TheIntroDB, and the episodes' own sound, for Skip intro and Skip recap (segments.py)
 
   catfin_meta.py --config /etc/catfin/config.json [--refresh <item id>] [--all]
 A wrong match is fixed in <data>/meta/overrides.json: {"<item id>": {"tvmaze": 123}} or {"<item id>": {"imdb": "tt..."}}.
@@ -32,6 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import db  # noqa: E402
+import segments  # noqa: E402
 
 VERSION = 1
 AGENT = "catfin/1.0 (personal media library on a home server)"
@@ -407,6 +409,10 @@ def run(data, force_ids=(), everything=False):
             log("failed:", it["title"], e)
     episodes_of_known_shows()
     frames()
+    try:
+        segments.run(DATA, get)
+    except Exception as e:  # noqa: BLE001
+        log("intro and recap times failed:", e)
     try:
         ratings(force=everything or bool(force_ids))
     except Exception as e:  # noqa: BLE001

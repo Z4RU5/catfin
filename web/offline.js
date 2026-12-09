@@ -75,7 +75,7 @@ window.Offline = (() => {
       id: it.id, fid: f.id, kind: it.kind, title: it.title, show: it.show || null, season: it.season, episode: it.episode,
       episode_title: it.episode_title, year: it.year, stereo: it.stereo, duration: f.duration || it.duration, size: f.size,
       mime: f.mime || 'video/mp4', vcodec: f.vcodec, acodec: f.acodec, subs, next: it.next, position: it.position || 0,
-      watched: it.watched, state: 'downloading', at: Date.now(),
+      watched: it.watched, segments: it.segments || {}, state: 'downloading', at: Date.now(),
     });
     const urls = ['/media/' + f.id].concat(subs.map((s) => s.url));
     const reg = await navigator.serviceWorker.ready;
@@ -182,7 +182,7 @@ window.Offline = (() => {
     try {
       const p = load(PENDING);
       for (const [item, body] of Object.entries(p)) {
-        await Catfin.post('/api/progress', { item, position: body.position, duration: body.duration, device: body.device });
+        await Catfin.post('/api/progress', { item, position: body.position, duration: body.duration, device: body.device, base: body.base });
         const now = load(PENDING);
         if (now[item] && now[item].at === body.at) { delete now[item]; store(PENDING, now); }
       }

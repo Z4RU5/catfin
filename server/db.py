@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS wanted (
   message TEXT, requested_at REAL, updated_at REAL);
 CREATE TABLE IF NOT EXISTS track_prefs (
   group_id TEXT PRIMARY KEY, audio TEXT, subs TEXT, updated_at REAL);
+CREATE TABLE IF NOT EXISTS segments (
+  item_id TEXT PRIMARY KEY, local TEXT, local_tried TEXT, local_at REAL, online TEXT, online_at REAL, result TEXT);
 DROP TABLE IF EXISTS import_files;
 DROP TABLE IF EXISTS import_jobs;
 DROP TABLE IF EXISTS copied;

@@ -7,6 +7,7 @@ import convert
 import db
 import names
 import probe
+import segments
 
 _scan_lock = threading.Lock()
 
@@ -115,9 +116,10 @@ def _scan(data, do_probe):
 
 
 def request_meta(data):
-    """Leaves data/requests/meta when a show or film has no pictures and ratings yet: catfin-meta.path sees it and
-    starts catfin-meta.service, the one part of Catfin that may go to the internet."""
-    if db.row("SELECT 1 FROM items WHERE kind IN ('show','film') AND missing=0 AND meta_json IS NULL"):
+    """Leaves data/requests/meta when a show or film has no pictures and ratings yet, or an episode on the server has
+    not had its intro looked for: catfin-meta.path sees it and starts catfin-meta.service, the one part of Catfin that
+    may go to the internet."""
+    if db.row("SELECT 1 FROM items WHERE kind IN ('show','film') AND missing=0 AND meta_json IS NULL") or segments.wanted():
         d = os.path.join(data, "requests")
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "meta"), "w", encoding="utf-8") as f:
