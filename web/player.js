@@ -34,17 +34,15 @@ window.Player = (() => {
     return !!(window.MediaSource && MediaSource.isTypeSupported && MediaSource.isTypeSupported(type));
   }
 
-  const skipIcon = (dir, n) => '<span class="skipicon">' + I(dir < 0 ? 'replay' : 'forward') + '<small>' + n + '</small></span>';
-
   function build(view) {
     view.innerHTML = '<div class="player"><video playsinline preload="auto"></video>' +
       '<div class="ripple left"><div>' + I('replay') + '<span></span></div></div><div class="ripple right"><div>' + I('forward') + '<span></span></div></div>' +
       '<div class="spinner" hidden></div>' +
       '<div class="ui"><div class="shade"></div>' +
       '<div class="head"><button class="pbtn" data-act="back" aria-label="Back">' + I('back') + '</button><div class="title"><b></b><span></span></div></div>' +
-      '<div class="mid"><button class="pbtn" data-act="b10" aria-label="10 seconds back">' + skipIcon(-1, 10) + '</button>' +
+      '<div class="mid"><button class="pbtn" data-act="b10" aria-label="10 seconds back">' + I('replay10') + '</button>' +
       '<button class="pbtn play" data-act="play" aria-label="Play">' + I('play') + '</button>' +
-      '<button class="pbtn" data-act="f10" aria-label="10 seconds forward">' + skipIcon(1, 10) + '</button></div>' +
+      '<button class="pbtn" data-act="f10" aria-label="10 seconds forward">' + I('forward10') + '</button></div>' +
       '<div class="foot"><div class="seek" role="slider" aria-label="Position" tabindex="0"><div class="track"><div class="buf"></div><div class="done"></div><div class="knob"></div></div><div class="tip"></div></div>' +
       '<div class="times"><span class="cur">0:00</span><span class="rem"></span></div>' +
       '<div class="tools"><button class="pbtn skip30" data-act="b30" aria-label="30 seconds back">' + I('rewind') + '30 s</button>' +

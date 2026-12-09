@@ -2,6 +2,9 @@
 'use strict';
 
 window.icon = (() => {
+  // the 10 in the 10 s icons: real type, centred on the circle's middle (12, 13) by the SVG itself
+  const TEN = '<text x="12" y="13" text-anchor="middle" dominant-baseline="central" fill="currentColor" stroke="none" ' +
+    'font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="8.2" font-weight="700">10</text>';
   const P = {
     play: ['fill', '<path d="M7.5 4.8v14.4a.8.8 0 0 0 1.2.7l11.6-7.2a.8.8 0 0 0 0-1.4L8.7 4.1a.8.8 0 0 0-1.2.7z"/>'],
     pause: ['fill', '<rect x="6" y="4.5" width="4.2" height="15" rx="1"/><rect x="13.8" y="4.5" width="4.2" height="15" rx="1"/>'],
@@ -26,6 +29,9 @@ window.icon = (() => {
     info: ['', '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>'],
     volume: ['', '<path d="M4 9.5v5h3.5L12 18V6L7.5 9.5z"/><path d="M15.5 9a4.5 4.5 0 0 1 0 6"/>'],
     mute: ['', '<path d="M4 9.5v5h3.5L12 18V6L7.5 9.5z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/>'],
+    // 10 s back and forward: a circle with the arrowhead at the top and the 10 inside
+    replay10: ['', '<path d="M12 5a8 8 0 1 1-6.93 4M14 3l-2 2 2 2"/>' + TEN],
+    forward10: ['', '<path d="M12 5a8 8 0 1 0 6.93 4M10 3l2 2-2 2"/>' + TEN],
     pip: ['', '<rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11.5" width="6.5" height="5" rx="1" class="f"/>'],
   };
   return function icon(name, cls = '') {

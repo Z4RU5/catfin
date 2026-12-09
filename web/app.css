@@ -274,8 +274,6 @@ body.playing { background: #000; overflow: hidden; }
 .player .mid .pbtn .i { width: 34px; height: 34px; }
 .player .mid .pbtn.play { width: 80px; height: 80px; background: #ffffff1f; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
 .player .mid .pbtn.play .i { width: 40px; height: 40px; }
-.skipicon { position: relative; display: grid; place-items: center; }
-.skipicon small { position: absolute; font-size: 10.5px; font-weight: 800; top: 50%; left: 50%; transform: translate(-50%, -38%); }
 .player .foot { position: relative; padding: 0 14px calc(10px + env(safe-area-inset-bottom)); }
 .player .times { display: flex; justify-content: space-between; font-size: 13px; font-variant-numeric: tabular-nums; color: #e4e4e7; padding: 0 4px; }
 .seek { position: relative; height: 28px; display: flex; align-items: center; cursor: pointer; touch-action: none; }
