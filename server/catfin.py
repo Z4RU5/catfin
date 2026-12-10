@@ -28,6 +28,7 @@ import convert  # noqa: E402
 import db  # noqa: E402
 import drive  # noqa: E402
 import library  # noqa: E402
+import logs  # noqa: E402
 import security  # noqa: E402
 import state  # noqa: E402
 import stream  # noqa: E402
@@ -172,14 +173,21 @@ class Handler(BaseHTTPRequestHandler):
     def media(self, fid, head):
         if not ID.match(fid):
             return self.send(404, "not found\n", "text/plain; charset=utf-8", head=head)
-        f = db.row("SELECT play_path, mime FROM files WHERE id=? AND role='video'", (fid,))
+        f = db.row("SELECT play_path, mime, item_id FROM files WHERE id=? AND role='video'", (fid,))
         full = f and self.inside_data(f["play_path"] or "")
         if not full:
             return self.send(404, "not found\n", "text/plain; charset=utf-8", head=head)
         mime = stream.TYPES.get(os.path.splitext(full)[1].lower()) or f["mime"] or "video/mp4"
         if mime == "video/x-matroska":
             mime = "video/webm"  # Chrome plays Matroska with codecs it knows only when it's called WebM ("Try anyway")
-        stream.send_file(self, full, mime, head, SECURITY)
+        sent = stream.send_file(self, full, mime, head, SECURITY)
+        if sent:  # the media log (logs.py): how fast this response went out, for catfin_stalls.py
+            logs.append(CONF["data"], "media.jsonl", {**sent, "file": fid, "item": f["item_id"], "peer": self.peer()})
+
+    def peer(self):
+        """The device's Tailscale address, as tailscale serve passes it on (for the logs only, never for access)."""
+        v = (self.headers.get("X-Forwarded-For") or "").split(",")[-1].strip()
+        return v[:64] or None
 
     def subs(self, rest, head):
         m = re.fullmatch(r"([0-9a-f]{16})/(\d{1,3})\.vtt", rest)
@@ -234,6 +242,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.api({"started": library.scan_in_background(CONF["data"])})
             if path == "/api/prefs":
                 return self.api(set_prefs(body))
+            if path == "/api/stall":  # the player waited for data while playing: kept for catfin_stalls.py
+                logs.append(CONF["data"], "stalls.jsonl", logs.stall_record(body, self.peer()))
+                return self.api({"ok": True})
             if not isinstance(iid, str) or not ID.match(iid):
                 return self.api({"error": "bad item"}, 400)
             if season is not None and (not isinstance(season, int) or not 0 <= season < 1000):

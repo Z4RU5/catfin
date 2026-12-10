@@ -1,6 +1,7 @@
 """Sending a file with HTTP Range requests (206), so the player can seek anywhere without downloading the start."""
 import os
 import re
+import time
 
 CHUNK = 256 * 1024
 TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".mkv": "video/x-matroska",
@@ -30,7 +31,9 @@ def parse_range(header, size):
 
 
 def send_file(handler, path, ctype=None, head=False, extra=None):
-    """Answers a GET/HEAD for path on a BaseHTTPRequestHandler, honouring Range and If-Range (by ETag)."""
+    """Answers a GET/HEAD for path on a BaseHTTPRequestHandler, honouring Range and If-Range (by ETag).
+    Returns how a body went, for the media log (None when no body was sent): the first byte, bytes asked for and
+    sent, seconds, the longest wait between two chunk writes, and how it ended (complete, dropped, short)."""
     st = os.stat(path)
     size = st.st_size
     etag = '"%x-%x"' % (st.st_mtime_ns, size)
@@ -61,16 +64,31 @@ def send_file(handler, path, ctype=None, head=False, extra=None):
         handler.send_header(k, v)
     handler.end_headers()
     if head or length <= 0:
-        return
+        return None
+    t0 = last = time.monotonic()
+    t_wall = time.time()
+    sent, gap, wmax, how = 0, 0.0, 0.0, "complete"
     try:
         with open(path, "rb") as f:
             f.seek(start)
-            left = length
-            while left > 0:
-                buf = f.read(min(CHUNK, left))
+            while sent < length:
+                buf = f.read(min(CHUNK, length - sent))
                 if not buf:
+                    how = "short"
                     break
-                handler.wfile.write(buf)
-                left -= len(buf)
+                w = time.monotonic()
+                handler.wfile.write(buf)  # blocks while the network (or the player) isn't taking more
+                sent += len(buf)
+                now = time.monotonic()
+                gap, wmax, last = max(gap, now - last), max(wmax, now - w), now
     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
         handler.close_connection = True  # the player jumped elsewhere and dropped this one: normal
+        how = "dropped"
+    end = time.monotonic()
+    secs, gap = end - t0, max(gap, end - last)  # (a dropped one: the write it was stuck in counts too)
+    if how == "dropped":
+        wmax = max(wmax, end - last)
+    # max_gap: the longest time between two chunks going out (disk read + write); max_write: the longest one write
+    return {"t": round(t_wall, 3), "status": 206 if rng else 200, "start": start, "want": length, "sent": sent,
+            "secs": round(secs, 3), "mbps": round(sent * 8 / secs / 1e6, 2) if secs > 0 else None,
+            "max_gap": round(gap, 3), "max_write": round(wmax, 3), "end": how}

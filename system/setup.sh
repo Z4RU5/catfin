@@ -32,7 +32,7 @@ if ! id catfin >/dev/null 2>&1; then
 fi
 
 # 2. data folders on the data disk
-for d in "$DATA" "$DATA/library" "$DATA/converted" "$DATA/meta" "$DATA/thumbs" "$DATA/requests"; do
+for d in "$DATA" "$DATA/library" "$DATA/converted" "$DATA/meta" "$DATA/thumbs" "$DATA/requests" "$DATA/logs"; do
   if [ ! -d "$d" ]; then install -d -o catfin -g catfin -m 750 "$d"; did+=("made $d"); fi
 done
 

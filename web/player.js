@@ -68,8 +68,10 @@ window.Player = (() => {
     video.addEventListener('play', () => { paintPlay(); if (!root.querySelector('.card-next.credits')) hideCard(); wake(); });
     video.addEventListener('pause', () => { paintPlay(); save(); wake(); });
     video.addEventListener('seeked', () => save());
-    video.addEventListener('waiting', () => { root.querySelector('.spinner').hidden = false; });
-    video.addEventListener('playing', () => { root.querySelector('.spinner').hidden = true; });
+    video.addEventListener('waiting', () => { root.querySelector('.spinner').hidden = false; stallStart(); });
+    video.addEventListener('playing', () => { root.querySelector('.spinner').hidden = true; played = true; stallEnd('playing'); });
+    video.addEventListener('pause', () => stallEnd('paused'));
+    video.addEventListener('seeking', () => { seekAt = performance.now(); });
     video.addEventListener('canplay', () => { root.querySelector('.spinner').hidden = true; });
     video.addEventListener('ended', onEnded);
     video.addEventListener('error', onError);
@@ -92,6 +94,7 @@ window.Player = (() => {
   }
 
   async function load(id) {
+    stallEnd('closed');
     clearCountdown();
     if (item && ready) await save(true);
     ready = false;
@@ -169,7 +172,8 @@ window.Player = (() => {
     }
     const soundtracks = !local && item.file && item.file.tracks ? item.file.tracks.audio.length : 0;
     root.querySelector('[data-act=cc]').hidden = !subs.length && soundtracks < 2;
-    video.src = local ? '/offline/' + local.fid : '/media/' + item.file.id;
+    played = false;
+    video.src =local ? '/offline/' + local.fid : '/media/' + item.file.id;
     // the server is preparing this episode with the show's other soundtrack: play the old copy, switch when it's ready
     const tr = !local && item.file && item.file.tracks;
     if (tr && tr.wanted && tr.playing && !sameLang(tr.wanted, tr.playing)) waitForAudio(tr.wanted);
@@ -264,6 +268,33 @@ window.Player = (() => {
   function toggleUi() {
     if (closeMenu()) return wake();  // a tap on the picture closes an open panel
     if (root.classList.contains('hide')) wake(); else hideUi();
+  }
+
+  // ---------- the stall log: each time the video stops to wait for data while playing, what the browser had buffered
+  // and how long it waited go to the server (server/logs.py), to be read beside its log of the video's requests.
+  // Silent: it never shows anything, and a report that can't be sent is dropped.
+  let stall = null, seekAt = -1e9, played = false;
+  function stallStart() {
+    if (stall || !item || !video.getAttribute('src') || video.paused) return;
+    const t = video.currentTime, b = video.buffered, c = navigator.connection;
+    let ahead = 0, end = 0;
+    for (let i = 0; i < b.length; i++) {
+      end = Math.max(end, b.end(i));
+      if (b.start(i) <= t && t <= b.end(i)) ahead = b.end(i) - t;  // the stretch it is playing in
+    }
+    stall = { from: performance.now(), body: { t: Date.now() / 1000, item: item.id, device: me(), source: local ? 'download' : 'server',
+      position: t, ahead, buffered_end: end, ranges: b.length, ready_state: video.readyState, network_state: video.networkState,
+      after_seek: video.seeking || performance.now() - seekAt < 2000, startup: !played, visible: document.visibilityState === 'visible',
+      net: c ? { type: c.effectiveType || null, downlink: c.downlink, rtt: c.rtt } : null } };
+  }
+  // how it ended: 'playing', 'paused', or 'closed' (the player closed or moved on first: unfinished)
+  function stallEnd(how) {
+    if (!stall) return;
+    const s = stall.body;
+    s.seconds = (performance.now() - stall.from) / 1000;
+    s.end = how;
+    stall = null;
+    Catfin.post('/api/stall', s, how === 'closed').catch(() => {});
   }
 
   // ---------- the seek bar
@@ -407,6 +438,8 @@ window.Player = (() => {
         stopWaiting();
         item.file = f;
         swapAt = video.currentTime;
+        stallEnd('closed');
+        played = false;
         const playing = !video.paused;
         video.src = '/media/' + f.id + '?v=' + Date.now();  // the new copy, from where you are
         if (playing) video.play().catch(() => show(true));
@@ -557,6 +590,7 @@ window.Player = (() => {
   }
 
   function onError() {
+    stallEnd('error');
     if (!item || !video.getAttribute('src')) return;
     const f = item.file || local || {};
     const n = root.querySelector('.notice');
@@ -660,12 +694,13 @@ window.Player = (() => {
     map[k]();
     wake();
   });
-  window.addEventListener('pagehide', () => save(true));
+  window.addEventListener('pagehide', () => { stallEnd('closed'); save(true); });
   document.addEventListener('visibilitychange', () => { if (document.hidden) save(true); else catchUp(); });
   window.addEventListener('online', catchUp);
 
   function stop() {
     if (!video) return;
+    stallEnd('closed');
     if (ready) save(true);
     clearInterval(saveTimer);
     clearTimeout(hideTimer);

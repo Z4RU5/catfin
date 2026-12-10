@@ -21,9 +21,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 import catfin  # noqa: E402
 import catfin_drive  # noqa: E402
 import catfin_meta  # noqa: E402
+import catfin_stalls  # noqa: E402
 import db  # noqa: E402
 import drive  # noqa: E402
 import library  # noqa: E402
+import logs  # noqa: E402
 import names  # noqa: E402
 import security  # noqa: E402
 import segments  # noqa: E402
@@ -477,6 +479,57 @@ class Drive(unittest.TestCase):
         self.assertEqual(sha(self.big), sha(dst))
 
 
+class Logs(unittest.TestCase):
+    def setUp(self):
+        self.data = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.data, True)
+
+    def test_rotation(self):
+        real = logs.MAX
+        logs.MAX = 300
+        try:
+            for i in range(20):
+                logs.append(self.data, "media.jsonl", {"n": i, "pad": "x" * 40})
+        finally:
+            logs.MAX = real
+        path = os.path.join(self.data, "logs", "media.jsonl")
+        self.assertTrue(os.path.isfile(path + ".1"))
+        self.assertLessEqual(os.path.getsize(path), 300 + 60)
+        with open(path + ".1", encoding="utf-8") as f:
+            older = [json.loads(x)["n"] for x in f]
+        with open(path, encoding="utf-8") as f:
+            newer = [json.loads(x)["n"] for x in f] if os.path.getsize(path) else []
+        self.assertEqual(older + newer, list(range(20 - len(older) - len(newer), 20)))
+
+    def test_clean_stall(self):
+        self.assertEqual(logs.clean_stall({"position": 3, "visible": True, "device": "Phone#x", "what": 1}),
+                         {"position": 3, "visible": True, "device": "Phone#x"})
+        for bad in ({"position": "3"}, {"seconds": float("nan")}, {"visible": 1}, {"device": "x" * 200},
+                    {"item": "nothex0000000000"}, {"net": {"rtt": "fast"}}, {"ahead": True}):
+            with self.assertRaises(ValueError, msg=bad):
+                logs.clean_stall(bad)
+
+    def test_peer_path(self):
+        status = {"Peer": {"k1": {"TailscaleIPs": ["100.64.0.9", "fd7a::9"], "CurAddr": "", "Relay": "zzz", "Active": True},
+                           "k2": {"TailscaleIPs": ["100.64.0.7"], "CurAddr": "198.51.100.4:41641", "Relay": "zzz"}}}
+        self.assertEqual(logs.peer_path(status, "100.64.0.9")["relay"], "zzz")
+        self.assertFalse(logs.peer_path(status, "100.64.0.9")["direct"])
+        self.assertTrue(logs.peer_path(status, "100.64.0.7")["direct"])
+        self.assertEqual(logs.peer_path(status, "100.64.0.1"), {"found": False})
+        self.assertIsNone(logs.peer_path(None, "100.64.0.9"))
+        rec = logs.stall_record({"seconds": 1.5}, "100.64.0.7", status_fn=lambda: status)
+        self.assertEqual(rec["tailscale"]["cur_addr"], "198.51.100.4:41641")
+
+    def test_reader(self):
+        stall = {"t": 1000.0, "item": "a" * 16, "seconds": 4.0, "ahead": 30.0, "peer": "p", "end": "playing"}
+        media = [{"t": 950.0, "secs": 20.0, "item": "a" * 16, "peer": "p", "start": 0, "sent": 10, "want": 10, "end": "complete"},
+                 {"t": 900.0, "secs": 5.0, "item": "a" * 16, "start": 0},       # long before the window
+                 {"t": 990.0, "secs": 5.0, "item": "b" * 16, "start": 0},       # another video
+                 {"t": 1002.0, "secs": 1.0, "item": "a" * 16, "peer": "q"}]     # another device
+        self.assertEqual(catfin_stalls.around(stall, media, 60), media[:1])
+        self.assertIn("buffered ahead 30.0 s", catfin_stalls.describe(stall, media, 60))
+
+
 class Server(unittest.TestCase):
     """The HTTP side in dev mode (no owner check), on a free port."""
 
@@ -555,6 +608,66 @@ class Server(unittest.TestCase):
             self.assertEqual(e.exception.code, 403)
         finally:
             catfin.CONF["dev"] = True
+
+    def lines(self, name, want, wait=3):
+        """The lines of <data>/logs/<name> that have every key/value of want (a response is logged once it has ended)."""
+        path = os.path.join(self.data, "logs", name)
+        deadline = time.monotonic() + wait
+        while True:
+            found = []
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as f:
+                    found = [r for r in map(json.loads, f) if all(r.get(k) == v for k, v in want.items())]
+            if found or time.monotonic() > deadline:
+                return found
+            time.sleep(0.05)
+
+    def post_stall(self, body, headers):
+        req = urllib.request.Request(self.base + "/api/stall", data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", **headers})
+        with urllib.request.urlopen(req) as r:
+            return json.load(r)
+
+    def test_media_log(self):
+        req = urllib.request.Request(self.base + "/media/" + self.fid, headers={"Range": "bytes=1000-5999"})
+        with urllib.request.urlopen(req) as r:
+            self.assertEqual(len(r.read()), 5000)
+        found = self.lines("media.jsonl", {"start": 1000, "want": 5000})
+        self.assertEqual(len(found), 1)
+        m = found[0]
+        self.assertEqual((m["sent"], m["end"], m["status"], m["file"]), (5000, "complete", 206, self.fid))
+        self.assertEqual(m["item"], db.row("SELECT item_id FROM files WHERE id=?", (self.fid,))["item_id"])
+        for k in ("t", "secs", "max_gap", "max_write"):
+            self.assertIsInstance(m[k], (int, float), k)
+
+    def test_stall_is_kept_and_needs_the_page(self):
+        iid = db.row("SELECT item_id FROM files WHERE id=?", (self.fid,))["item_id"]
+        stall = {"t": 1700000000.5, "item": iid, "device": "Phone#abc123", "source": "server", "position": 612.4,
+                 "ahead": 41.2, "buffered_end": 653.6, "ranges": 1, "ready_state": 2, "network_state": 2,
+                 "after_seek": False, "startup": False, "visible": True, "seconds": 3.25, "end": "playing",
+                 "net": {"type": "4g", "downlink": 7.5, "rtt": 100}, "extra": "dropped"}
+        host = "127.0.0.1:%d" % self.httpd.server_address[1]
+        page = {"X-Catfin": "1", "Sec-Fetch-Site": "same-origin", "Origin": "https://" + host, "Host": host}
+        real, owner = security.is_owner, catfin.CONF.get("owner_login")
+        security.is_owner = lambda *a, **k: True  # the owner, as if through tailscale serve
+        catfin.CONF.update({"dev": False, "owner_login": "owner@example.com"})
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as e:  # no X-Catfin header: not from the app's page
+                self.post_stall(stall, {k: v for k, v in page.items() if k != "X-Catfin"})
+            self.assertEqual(e.exception.code, 403)
+            self.assertEqual(self.post_stall(stall, page), {"ok": True})
+        finally:
+            security.is_owner = real
+            catfin.CONF.update({"dev": True, "owner_login": owner})
+        found = self.lines("stalls.jsonl", {"t": 1700000000.5})
+        self.assertEqual(len(found), 1)
+        s = found[0]
+        self.assertEqual((s["item"], s["ahead"], s["seconds"], s["end"], s["net"]["rtt"]), (iid, 41.2, 3.25, "playing", 100))
+        self.assertNotIn("extra", s)
+        self.assertIsNone(s["tailscale"])  # no device address from tailscale serve here
+        with self.assertRaises(urllib.error.HTTPError) as e:  # a number that isn't one
+            self.post_stall({**stall, "ahead": "lots"}, {})
+        self.assertEqual(e.exception.code, 400)
 
     def test_home_and_bad_ids(self):
         with urllib.request.urlopen(self.base + "/api/home") as r:
