@@ -6,6 +6,7 @@ import time
 import convert
 import db
 import drive
+import keep
 import probe
 import segments
 
@@ -203,6 +204,7 @@ def show_view(user, sid):
     return {**info(show), "id": sid, "kind": "show", "title": title_of(show), "rating": _rating(user, sid),
             "watched": sum(e["watched"] for e in eps), "total": len(eps),
             "on_server": sum(e["where"] == "server" for e in eps), "drive_connected": drive.connected(),
+            "keep_ready": keep.is_on(sid),
             "seasons": [{"season": s, "episodes": seasons[s]} for s in sorted(seasons)],
             "up_next": up["id"] if up else None}
 

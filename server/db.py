@@ -1,4 +1,5 @@
-"""The database: the library, the drive's remembered list and the queue of picks, per-person state, ratings.
+"""The database: the library, the drive's remembered list and the queue of picks, per-person state, ratings, and the
+shows kept ready (keep.py).
 SQLite, one connection per thread, WAL."""
 import hashlib
 import os
@@ -38,6 +39,8 @@ CREATE TABLE IF NOT EXISTS track_prefs (
   group_id TEXT PRIMARY KEY, audio TEXT, subs TEXT, updated_at REAL);
 CREATE TABLE IF NOT EXISTS segments (
   item_id TEXT PRIMARY KEY, local TEXT, local_tried TEXT, local_at REAL, online TEXT, online_at REAL, result TEXT);
+CREATE TABLE IF NOT EXISTS keep_ready (show_id TEXT PRIMARY KEY, on_at REAL);
+CREATE TABLE IF NOT EXISTS keep_picks (item_id TEXT PRIMARY KEY, show_id TEXT, at REAL);
 DROP TABLE IF EXISTS import_files;
 DROP TABLE IF EXISTS import_jobs;
 DROP TABLE IF EXISTS copied;

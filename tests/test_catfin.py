@@ -24,6 +24,7 @@ import catfin_meta  # noqa: E402
 import catfin_stalls  # noqa: E402
 import db  # noqa: E402
 import drive  # noqa: E402
+import keep  # noqa: E402
 import library  # noqa: E402
 import logs  # noqa: E402
 import names  # noqa: E402
@@ -477,6 +478,76 @@ class Drive(unittest.TestCase):
             with open(p, "rb") as f:
                 return hashlib.sha256(f.read()).hexdigest()
         self.assertEqual(sha(self.big), sha(dst))
+
+
+class KeepReady(unittest.TestCase):
+    """Keep ready: the next episodes come over by themselves, watched ones leave later, and off keeps what is there."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.src = os.path.join(self.root, "drive", "media")
+        self.data = os.path.join(self.root, "data")
+        os.makedirs(os.path.join(self.src, "Paper.Moons.S01"))
+        for n in range(1, 6):
+            with open(os.path.join(self.src, "Paper.Moons.S01", "Paper.Moons.S01E%02d.mkv" % n), "wb") as f:
+                f.write(os.urandom(1000 + n))
+        db.open_db(os.path.join(self.data, "catfin.db"))
+        drive.catalogue(self.src)
+        self.show = library.item_id("show:paper moons")
+        self.ep = [library.item_id("ep:paper moons|s01e%03d" % n) for n in range(1, 6)]
+
+    def where(self):
+        return [drive.where(e) for e in self.ep]
+
+    def watched_long_ago(self, e, ago):
+        state.save_progress("me", e, 95, 100)
+        t = db.now() - ago
+        db.run("UPDATE state SET watched_at=?, updated_at=? WHERE item_id=?", (t, t, e))
+
+    def test_on_watch_clear_off(self):
+        self.assertFalse(state.show_view("me", self.show)["keep_ready"])
+        r = keep.set_on(self.data, "me", self.show, True)
+        self.assertEqual(r["queued"], 3)
+        self.assertEqual(self.where(), ["queued"] * 3 + ["drive"] * 2)
+        catfin_drive.work(self.data, self.src, once=True)
+        self.assertEqual(self.where(), ["server"] * 3 + ["drive"] * 2)
+        # just watched: nothing leaves yet (a day by default; and never within minutes of playing)
+        state.save_progress("me", self.ep[0], 95, 100)
+        keep.after_watching(self.data, "me", self.ep[0])
+        self.assertEqual(self.where()[:4], ["server"] * 3 + ["queued"])  # the next one is on its way
+        keep.set_settings(after="now")
+        keep.tick(self.data, "me", self.show)
+        self.assertEqual(self.where()[0], "server")  # still within the quiet minutes after playing
+        self.watched_long_ago(self.ep[0], 3600)
+        self.assertEqual(keep.tick(self.data, "me", self.show)["removed"], 1)
+        self.assertEqual(self.where()[0], "drive")
+        self.assertEqual(state.item_view("me", self.ep[0])["watched"], True)  # the tick stays
+        # a watched episode being played again stays
+        self.watched_long_ago(self.ep[1], 3600)
+        db.run("UPDATE state SET position=40 WHERE item_id=?", (self.ep[1],))
+        keep.tick(self.data, "me", self.show)
+        self.assertEqual(self.where()[1], "server")
+        self.assertEqual(self.where()[3:], ["queued", "queued"])  # two watched: the next three are 3, 4 and 5
+        # off: what is there stays, the waiting copies are dropped
+        r = keep.set_on(self.data, "me", self.show, False)
+        self.assertEqual(r["cancelled"], 2)
+        self.assertEqual(self.where(), ["drive", "server", "server", "drive", "drive"])
+        self.watched_long_ago(self.ep[2], 3600)
+        keep.tick_all(self.data, "me")
+        self.assertEqual(self.where()[2], "server")  # off: nothing is cleared any more
+
+    def test_settings(self):
+        self.assertEqual(keep.settings(), (3, "day"))
+        keep.set_settings(5, "never")
+        self.assertEqual(keep.settings(), (5, "never"))
+        with self.assertRaises(ValueError):
+            keep.set_settings(4)
+        with self.assertRaises(ValueError):
+            keep.set_settings(after="soon")
+        self.assertEqual(keep.set_on(self.data, "me", self.show, True)["queued"], 5)
+        with self.assertRaises(KeyError):
+            keep.set_on(self.data, "me", self.ep[0], True)  # a show only
 
 
 class Logs(unittest.TestCase):

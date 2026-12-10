@@ -27,6 +27,7 @@ sys.path.insert(0, HERE)
 import convert  # noqa: E402
 import db  # noqa: E402
 import drive  # noqa: E402
+import keep  # noqa: E402
 import library  # noqa: E402
 import logs  # noqa: E402
 import security  # noqa: E402
@@ -265,11 +266,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.api(drive.cancel(iid, season))
             if path == "/api/remove":
                 return self.api(drive.remove(CONF["data"], iid, season))
+            if path == "/api/keep":  # Keep ready for a show: the next episodes fetched, watched ones cleared later
+                return self.api(keep.set_on(CONF["data"], user, iid, bool(body.get("on"))))
             if path == "/api/progress":
-                return self.api(state.save_progress(user, iid, float(body.get("position") or 0), body.get("duration"),
-                                                    str(body.get("device") or ""), body.get("base")))
+                r = state.save_progress(user, iid, float(body.get("position") or 0), body.get("duration"),
+                                        str(body.get("device") or ""), body.get("base"))
+                if r.get("watched") and not r.get("stale"):
+                    keep_round(user, iid)
+                return self.api(r)
             if path == "/api/watched":
-                return self.api(state.set_watched(user, iid, bool(body.get("watched"))))
+                r = state.set_watched(user, iid, bool(body.get("watched")))
+                keep_round(user, iid)
+                return self.api(r)
             if path == "/api/rating":
                 return self.api(state.set_rating(user, iid, body.get("rating") or 0))
         except KeyError:
@@ -277,6 +285,17 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError) as e:
             return self.api({"error": str(e) or "bad value"}, 400)
         self.api({"error": "not found"}, 404)
+
+
+def keep_round(user, iid):
+    """After a save or a watched tick: Keep ready's round for that show (if it is on there). Never fails the save."""
+    try:
+        if keep.is_on(iid):
+            keep.tick(CONF["data"], user, iid)  # a whole show marked
+        else:
+            keep.after_watching(CONF["data"], user, iid)
+    except Exception as e:
+        print("keep ready: %s" % e, file=sys.stderr, flush=True)
 
 
 _thumbs = threading.BoundedSemaphore(2)  # at most two ffmpeg frame grabs at once
@@ -317,12 +336,14 @@ SUBS = ("off",) + LANGUAGES     # Settings ▸ Subtitles
 
 def prefs():
     """The choices in Settings, shared by every device, and what the app calls the server ("Get onto <name>")."""
+    ahead, after = keep.settings()
     return {"audio": db.get_meta("pref_audio") or "eng", "subs": db.get_meta("pref_subs") or "off",
-            "server_name": CONF.get("server_name") or "the server"}
+            "keep_ahead": ahead, "keep_after": after, "server_name": CONF.get("server_name") or "the server"}
 
 
 def set_prefs(body):
     out = {}
+    keep.set_settings(body.get("keep_ahead"), body.get("keep_after"))  # (checked there; None leaves it)
     a, s = body.get("audio"), body.get("subs")
     if a is not None:
         if a not in SOUND:
@@ -370,6 +391,8 @@ def main(argv=None):
     db.open_db(os.path.join(CONF["data"], "catfin.db"))
     convert.start(CONF["data"])
     library.scan_in_background(CONF["data"])
+    if CONF["owner_login"] or CONF["dev"]:
+        keep.start(CONF["data"], "dev" if CONF["dev"] else CONF["owner_login"].lower())
     server = ThreadingHTTPServer(("127.0.0.1", int(CONF["port"])), Handler)
     server.daemon_threads = True
     print("catfin %s listening on 127.0.0.1:%d, data %s%s" % (version(), server.server_address[1], CONF["data"],

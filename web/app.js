@@ -297,7 +297,10 @@ function renderShow(d) {
     facts: facts(d, [seasons.length + ' season' + (seasons.length > 1 ? 's' : ''), d.network]),
     buttons: primary + '<button class="btn" data-watch-all="' + id + '" data-on="' + (d.watched === d.total ? 0 : 1) + '">' + I('check') +
       (d.watched === d.total ? 'Unwatch all' : 'Mark all watched') + '</button>',
-    after: '<div class="row-actions">' + stars(id, d.rating) + '</div>',
+    after: '<div class="row-actions">' + stars(id, d.rating) +
+      // Keep ready: the next episodes come onto the server by themselves, watched ones leave it later (Settings)
+      '<button class="pill' + (d.keep_ready ? ' on' : '') + '" data-keep="' + id + '" aria-pressed="' + !!d.keep_ready + '">' +
+      I(d.keep_ready ? 'check' : 'server') + '<span>' + (d.keep_ready ? 'Keeping ready' : 'Keep ready') + '</span></button></div>',
     fallback: upEp ? stillOf(upEp) : null,
   });
   h += '<div class="page" style="padding-top:0">';
@@ -479,6 +482,10 @@ async function about() {
     '<p class="setting-note">A browser plays one soundtrack per video, so ' + esc(HOST) + ' keeps this language when it gets an episode ready (English when a file doesn’t have it). Changing it redoes the episodes on ' + esc(HOST) + ' that have this language, a minute or two each.</p>' +
     '<h2>Subtitles</h2><ul class="choices">' + choice('subs', 'off', 'Off', p.subs === 'off') + Object.entries(LANG_NAMES).map(([k, w]) => choice('subs', k, w, p.subs === k)).join('') + '</ul>' +
     '<p class="setting-note">Shown whenever an episode has them in this language. In the player you can switch them for the moment; that becomes the setting.</p>' +
+    '<h2>Keep ready</h2><ul class="choices">' + [2, 3, 5].map((n) => choice('keep_ahead', n, 'The next ' + n + ' episodes', p.keep_ahead === n)).join('') + '</ul>' +
+    '<ul class="choices">' + [['now', 'Watched ones leave once you’ve finished them'], ['day', 'Watched ones leave a day later'], ['week', 'Watched ones leave a week later'], ['never', 'Watched ones stay']]
+      .map(([k, w]) => choice('keep_after', k, w, p.keep_after === k)).join('') + '</ul>' +
+    '<p class="setting-note">For the shows where you turn on Keep ready (on the show’s page): ' + esc(HOST) + ' fetches the next episodes from the drive by itself, and clears watched ones; the drive keeps them, and so do your place and ticks. Turning it off keeps what is there.</p>' +
     '<h2>About Catfin</h2><dl class="kv">' +
     '<dt>Library</dt><dd>' + s.shows + ' series, ' + s.episodes + ' episodes, ' + s.films + ' films</dd>' +
     '<dt>' + esc(Host()) + '</dt><dd>' + bytes(s.server_bytes) + ' of videos · ' + bytes(s.free_bytes) + ' free</dd>' +
@@ -507,7 +514,7 @@ document.addEventListener('click', async (ev) => {
     const kind = pref.dataset.pref, v = pref.dataset.v;
     pref.closest('ul').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b === pref));
     try {
-      const r = await post('/api/prefs', { [kind]: v });
+      const r = await post('/api/prefs', { [kind]: kind === 'keep_ahead' ? Number(v) : v });
       prefsCache = r;
       if (kind === 'audio') toast(r.redo ? r.redo + ' episode' + (r.redo > 1 ? 's' : '') + ' on ' + esc(HOST) + ' get redone with this soundtrack.' : 'Saved. New episodes get this soundtrack.', 4000);
       else toast('Saved', 1500);
@@ -569,6 +576,17 @@ document.addEventListener('click', async (ev) => {
     w.classList.toggle('on', on);
     try { await post('/api/watched', { item: w.dataset.watch, watched: on }); if (!location.hash.startsWith('#/film')) route(); } catch (e) { toast(esc(e.message)); }
     return;
+  }
+  const keepBtn = t('[data-keep]');
+  if (keepBtn) {
+    const on = keepBtn.getAttribute('aria-pressed') !== 'true';
+    keepBtn.disabled = true;
+    return act(async () => [await post('/api/keep', { item: keepBtn.dataset.keep, on }), await prefs()], ([r, p]) => {
+      const after = { now: 'once you’ve finished them', day: 'a day after you watch them', week: 'a week after you watch them', never: '' }[p.keep_after];
+      if (!r.on) return 'Off. What’s on ' + esc(HOST) + ' stays' + (r.cancelled ? '; ' + r.cancelled + ' waiting cop' + (r.cancelled > 1 ? 'ies' : 'y') + ' dropped.' : '.');
+      return 'The next ' + p.keep_ahead + ' episodes stay ready on ' + esc(HOST) + (after ? '; watched ones leave it ' + after : '') + '. Settings has the numbers.' +
+        (r.queued ? ' ' + r.queued + ' coming over' + (driveOn ? '.' : ' when the drive is plugged in.') : '');
+    });
   }
   const b = t('[data-watch-all],[data-get],[data-cancel],[data-remove],[data-phone],[data-phone-all],[data-unphone],[data-unwant]');
   if (!b) return;
