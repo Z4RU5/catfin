@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Catfin: a media server for your own series and films (Python standard library; ffmpeg for probing and converting).
+"""Catfin: a media server for your own series, films and audiobooks (Python standard library; ffmpeg for probing and converting).
 
 Listens on 127.0.0.1 only; the one way in is `tailscale serve --bg --https=8446 http://127.0.0.1:8098`. Owner only and
 fail closed: who is connecting comes from Tailscale (security.py), so there is no login screen. See the README.
@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import books  # noqa: E402
 import cast  # noqa: E402
 import convert  # noqa: E402
 import db  # noqa: E402
@@ -38,7 +39,7 @@ import stream  # noqa: E402
 
 WEB = os.path.join(os.path.dirname(HERE), "web")
 STATIC = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/app.css": "app.css",
-          "/player.js": "player.js", "/cast.js": "cast.js", "/stream.js": "stream.js", "/offline.js": "offline.js", "/icons.js": "icons.js", "/sw.js": "sw.js", "/manifest.webmanifest": "manifest.webmanifest",
+          "/player.js": "player.js", "/cast.js": "cast.js", "/stream.js": "stream.js", "/offline.js": "offline.js", "/books.js": "books.js", "/books.css": "books.css", "/icons.js": "icons.js", "/sw.js": "sw.js", "/manifest.webmanifest": "manifest.webmanifest",
           "/icons/icon.svg": "icons/icon.svg", "/icons/icon-192.png": "icons/icon-192.png",
           "/icons/icon-512.png": "icons/icon-512.png", "/icons/icon-maskable.png": "icons/icon-maskable.png"}
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -134,7 +135,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 return self.api(status(), head=head)
             if path == "/api/home":
-                return self.api(state.home(user), head=head)
+                return self.api({**state.home(user), "listening": books.listening(user)}, head=head)
+            if path == "/api/books":
+                return self.api(books.shelf(user), head=head)
             if path == "/api/drive":
                 return self.api(drive.status(), head=head)
             if path == "/api/prefs":
@@ -143,7 +146,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.api(cast.ask({"do": "devices" if path.endswith("s") else "status"}), head=head)
             m = re.fullmatch(r"/api/(show|item)/([0-9a-f]{16})", path)
             if m:
-                view = (state.show_view if m.group(1) == "show" else state.item_view)(user, m.group(2))
+                view = state.show_view(user, m.group(2)) if m.group(1) == "show" else state.item_view(user, m.group(2)) or books.view(user, m.group(2))
                 return self.api(view, head=head) if view else self.api({"error": "not found"}, 404, head)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
@@ -179,7 +182,7 @@ class Handler(BaseHTTPRequestHandler):
         fid, _, piece = fid.partition("/")  # <id>: the file; <id>/...: in pieces (fmp4.py)
         if not ID.match(fid):
             return self.send(404, "not found\n", "text/plain; charset=utf-8", head=head)
-        f = db.row("SELECT play_path, mime, item_id FROM files WHERE id=? AND role='video'", (fid,))
+        f = db.row("SELECT play_path, mime, item_id FROM files WHERE id=? AND role IN ('video','audio')", (fid,))
         full = f and self.inside_data(f["play_path"] or "")
         if not full:
             return self.send(404, "not found\n", "text/plain; charset=utf-8", head=head)
@@ -225,7 +228,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def art(self, rest, head):
         """Posters, backgrounds and stills that catfin_meta.py saved on the server (a phone never goes to the internet)."""
-        m = re.fullmatch(r"([0-9a-f]{16})/(poster|backdrop|still)\.jpg", rest)
+        m = re.fullmatch(r"([0-9a-f]{16})/(poster|backdrop|still|cover)\.jpg", rest)
         full = m and self.inside_data("meta/%s/%s.jpg" % (m.group(1), m.group(2)))
         if not full:
             return self.send(404, "not found\n", "text/plain; charset=utf-8", head=head)
@@ -266,6 +269,7 @@ class Handler(BaseHTTPRequestHandler):
         season = body.get("season")
         try:
             if path == "/api/rescan":
+                books.scan_in_background(CONF["data"])
                 return self.api({"started": library.scan_in_background(CONF["data"])})
             if path == "/api/prefs":
                 return self.api(set_prefs(body))
@@ -299,9 +303,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/progress":
                 r = state.save_progress(user, iid, float(body.get("position") or 0), body.get("duration"),
                                         str(body.get("device") or ""), body.get("base"))
+                books.heard(user, iid, body.get("heard"), body.get("day"))  # (an audiobook: the time listened since the last save)
                 if r.get("watched") and not r.get("stale"):
                     keep_round(user, iid)
                 return self.api(r)
+            if path == "/api/bookmark":
+                return self.api(books.set_bookmark(user, iid, body))
             if path == "/api/watched":
                 r = state.set_watched(user, iid, bool(body.get("watched")))
                 keep_round(user, iid)
@@ -391,9 +398,9 @@ def status():
     du = shutil.disk_usage(CONF["data"])
     last = db.get_meta("last_scan")
     return {"version": version(), "started": STARTED, "shows": counts.get("show", 0), "episodes": counts.get("episode", 0),
-            "films": counts.get("film", 0), "free_bytes": du.free, "total_bytes": du.total, "server_bytes": drive.server_bytes(),
+            "films": counts.get("film", 0), "books": counts.get("book", 0), "free_bytes": du.free, "total_bytes": du.total, "server_bytes": drive.server_bytes(),
             "last_scan": float(last) if last else None, "convert_queue": convert.queue_length(),
-            "converting": db.row("SELECT rel_path, progress FROM files WHERE status='converting' LIMIT 1"),
+            "converting": db.row("SELECT rel_path, progress FROM files WHERE status='converting' AND role='video' LIMIT 1"),
             "problems": db.rows("SELECT rel_path, status, error FROM files WHERE status IN ('failed','unsupported') LIMIT 20")}
 
 
@@ -419,6 +426,7 @@ def main(argv=None):
     db.open_db(os.path.join(CONF["data"], "catfin.db"))
     convert.start(CONF["data"])
     library.scan_in_background(CONF["data"])
+    books.scan_in_background(CONF["data"])
     if CONF["owner_login"] or CONF["dev"]:
         keep.start(CONF["data"], "dev" if CONF["dev"] else CONF["owner_login"].lower())
     if CONF["dev"]:  # on the server the cast agent is a service of its own

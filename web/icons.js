@@ -36,10 +36,19 @@ window.icon = (() => {
     replay10: ['', '<path d="M12 5a8 8 0 1 1-6.93 4M14 3l-2 2 2 2"/>' + TEN],
     forward10: ['', '<path d="M12 5a8 8 0 1 0 6.93 4M10 3l2 2-2 2"/>' + TEN],
     cast: ['', '<path d="M3.5 8V6.5A1.5 1.5 0 0 1 5 5h14a1.5 1.5 0 0 1 1.5 1.5v11A1.5 1.5 0 0 1 19 19h-5"/><path d="M3.5 11.5A7.5 7.5 0 0 1 11 19M3.5 15.2A3.8 3.8 0 0 1 7.3 19M3.5 19h.01"/>'],
+    book: ['', '<path d="M12 6.5C10 5 7.2 4.5 4 4.8v13.4c3.2-.3 6 .2 8 1.7 2-1.5 4.8-2 8-1.7V4.8C16.8 4.5 14 5 12 6.5z"/><path d="M12 6.5v13.4"/>'],
+    moon: ['', '<path d="M19.5 14.2A8 8 0 0 1 9.8 4.5a8 8 0 1 0 9.7 9.7z"/>'],
+    bookmark: ['', '<path d="M6.5 4h11v16L12 16l-5.5 4z"/>'],
+    list: ['', '<path d="M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/>'],
+    down: ['', '<path d="M5 9l7 7 7-7"/>'],
+    prev: ['fill', '<path d="M18.5 5.3v13.4a.7.7 0 0 1-1.1.6L8 12.6a.7.7 0 0 1 0-1.2l9.4-6.7a.7.7 0 0 1 1.1.6z"/><rect x="4.9" y="5" width="2.6" height="14" rx=".8"/>'],
     pip: ['', '<rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11.5" width="6.5" height="5" rx="1" class="f"/>'],
   };
-  return function icon(name, cls = '') {
+  function icon(name, cls = '') {
     const [kind, body] = P[name] || P.info;
     return '<svg class="i' + (kind ? ' ' + kind : '') + (cls ? ' ' + cls : '') + '" viewBox="0 0 24 24" aria-hidden="true">' + body + '</svg>';
-  };
+  }
+  // the audiobook player's two buttons: the 10 s circles with any number of seconds in them (-15, 30 ...)
+  icon.step = (s) => icon(s < 0 ? 'replay10' : 'forward10').replace('>10<', '>' + Math.abs(s) + '<');
+  return icon;
 })();

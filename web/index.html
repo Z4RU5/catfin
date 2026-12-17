@@ -10,11 +10,13 @@
 <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/icons/icon-192.png">
 <link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/books.css">
 <script src="/icons.js" defer></script>
 <script src="/offline.js" defer></script>
 <script src="/cast.js" defer></script>
 <script src="/stream.js" defer></script>
 <script src="/player.js" defer></script>
+<script src="/books.js" defer></script>
 <script src="/app.js" defer></script>
 </head>
 <body>
@@ -22,6 +24,7 @@
   <a href="#/" class="brand"><img src="/icons/icon.svg" alt="" width="26" height="26"><span>Catfin</span></a>
   <nav>
     <a href="#/">Home</a>
+    <a href="#/books">Books</a>
     <a href="#/drive">Drive</a>
     <a href="#/downloads">Downloads</a>
   </nav>
@@ -30,6 +33,7 @@
 </header>
 <main id="view" aria-live="polite"></main>
 <div class="castbar" id="castbar" hidden></div>
+<div class="bookbar" id="bookbar" hidden></div>
 <nav class="tabs-bar" id="tabs"></nav>
 <div id="toast" class="toast" hidden></div>
 </body>

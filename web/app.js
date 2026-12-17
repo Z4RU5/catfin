@@ -1,4 +1,5 @@
-// Catfin's app: one page, hash routes (#/, #/show/<id>, #/film/<id>, #/play/<id>, #/drive, #/downloads, #/about).
+// Catfin's app: one page, hash routes (#/, #/show/<id>, #/film/<id>, #/play/<id>, #/drive, #/downloads, #/about;
+// and the audiobooks' #/books, #/book/<id>, #/listen/<id>: books.js).
 // Three places a video can be: on the drive (the shelf, remembered while it is unplugged), on the server ("ready",
 // after "Get ready": it streams anywhere) and on this phone (downloaded, plays without the network). The person only
 // sees ready or not, and downloaded or not. Pictures and ratings come from
@@ -250,6 +251,7 @@ function menuRows(e) {
 }
 function trouble(e) { return e.where === 'server' ? { unsupported: 'Can’t play yet', failed: 'Broken file' }[e.status] || '' : e.where === 'failed' ? 'Couldn’t copy it' : ''; }
 function errorView(e) {
+  document.body.classList.remove('listening');  // (the player that couldn't open hides the tabs: back they come)
   if (e instanceof NoNetwork && Object.keys(window.Offline.all()).length) return downloads(true);
   view.innerHTML = '<div class="page"><p class="empty">' + esc(e instanceof NoNetwork ? 'No connection to ' + esc(HOST) + ', and nothing downloaded on this device.' : e.message || e) + '</p></div>';
 }
@@ -300,6 +302,7 @@ async function home() {
     }
     h += '</div></section>';
   }
+  h += window.Books.homeStrip(d.listening);
   const posters = (list, kind) => list.map((x) => {
     const away = kind === 'show' ? x.on_server === 0 : !playable(x);
     const coming = kind === 'show' ? x.busy : preparing(x);
@@ -314,7 +317,7 @@ async function home() {
   }).join('');
   if (d.shows.length) h += '<section class="shelf"><h2>Series</h2><div class="strip">' + posters(d.shows, 'show') + '</div></section>';
   if (d.films.length) h += '<section class="shelf"><h2>Films</h2><div class="strip">' + posters(d.films, 'film') + '</div></section>';
-  if (!d.shows.length && !d.films.length) h += '<div class="page"><p class="empty">Nothing here yet. Plug the drive into ' + esc(HOST) + ', and what’s on it shows up here.</p></div>';
+  if (!d.shows.length && !d.films.length && !d.listening.length) h += '<div class="page"><p class="empty">Nothing here yet. Plug the drive into ' + esc(HOST) + ', and what’s on it shows up here.</p></div>';
   view.innerHTML = h;
   paint(view);
 }
@@ -554,16 +557,16 @@ async function downloads(offline = false) {
     h += '<div class="note">' + I('download') + '<span class="grow"><b>' + waiting + ' waiting</b> to get ready first. They download by themselves after that, while Catfin is open.</span></div>';
   }
   if (!list.length && !waiting) {
-    h += '<p class="empty">Nothing downloaded yet. Tap <b>Download</b> on any episode or film to watch it without internet. Best at home, on Wi-Fi.</p>';
+    h += '<p class="empty">Nothing downloaded yet. Tap <b>Download</b> on any episode, film or book to have it without internet. Best at home, on Wi-Fi.</p>';
   }
   h += '<ul class="list">';
   for (const d of list) {
     const run = window.Offline.progress(d.fid);
     const p = run && run.total ? Math.floor((100 * run.done) / run.total) : 0;
-    const title = d.show ? d.show.title : d.title;
-    const sub = (d.show ? epLabel(d) + (d.episode_title ? ' · ' + d.episode_title : '') + ' · ' : '') + bytes(d.size) + ' · ' +
+    const title = d.show ? d.show.title : d.title, isBook = d.kind === 'book';
+    const sub = (isBook && d.book.author ? d.book.author + ' · ' : d.show ? epLabel(d) + (d.episode_title ? ' · ' + d.episode_title : '') + ' · ' : '') + bytes(d.size) + ' · ' +
       (d.state === 'done' ? (d.position > 30 ? clock(d.position) + ' in' : 'ready') : d.state === 'failed' ? 'failed (' + (d.why || '') + ')' : 'downloading ' + p + '%');
-    h += '<li><a class="grow" href="' + (d.state === 'done' ? '#/play/' + d.id : '#/downloads') + '"><div class="t">' + esc(title) + '</div><div class="d">' + esc(sub) + '</div>' +
+    h += '<li><a class="grow" href="' + (d.state === 'done' ? (isBook ? '#/book/' : '#/play/') + d.id : '#/downloads') + '"><div class="t">' + esc(title) + '</div><div class="d">' + esc(sub) + '</div>' +
       (d.state === 'downloading' ? bar(p) : '') + '</a><button class="iconbtn" data-unphone="' + d.fid + '" aria-label="' + (d.state === 'downloading' ? 'Stop' : 'Delete') + '">' + I(d.state === 'downloading' ? 'x' : 'trash') + '</button></li>';
   }
   view.innerHTML = h + '</ul></div>';
@@ -591,8 +594,9 @@ async function about() {
     '<ul class="choices">' + [['now', 'Watched ones are cleared once you’ve finished them'], ['day', 'Watched ones are cleared a day later'], ['week', 'Watched ones are cleared a week later'], ['never', 'Watched ones stay']]
       .map(([k, w]) => choice('keep_after', k, w, p.keep_after === k)).join('') + '</ul>' +
     '<p class="setting-note">Clearing only frees the space: they stay in your collection, and so do your place and ticks.</p>' +
+    '<h2>Audiobooks</h2><p class="setting-note">For this ' + THIS + '; another device keeps its own.</p>' + window.Books.settings() +
     '<h2>About Catfin</h2><dl class="kv">' +
-    '<dt>Library</dt><dd>' + s.shows + ' series, ' + s.episodes + ' episodes, ' + s.films + ' films</dd>' +
+    '<dt>Library</dt><dd>' + s.shows + ' series, ' + s.episodes + ' episodes, ' + s.films + ' films' + (s.books ? ', ' + plural(s.books, 'audiobook') : '') + '</dd>' +
     '<dt>Ready to watch</dt><dd>' + bytes(s.server_bytes) + ' on ' + esc(HOST) + ' · ' + bytes(s.free_bytes) + ' free</dd>' +
     '<dt>Getting ready</dt><dd>' + (s.converting ? esc(s.converting.rel_path.split('/').pop()) + ' · ' + Math.round((s.converting.progress || 0) * 100) + '%' : 'nothing') +
     (s.convert_queue > 1 ? ' · ' + (s.convert_queue - 1) + ' more' : '') + '</dd>' +
@@ -601,7 +605,8 @@ async function about() {
   if (s.problems.length) {
     h += '<h2>Files that can’t play</h2><ul class="list">' + s.problems.map((p) => '<li><span class="grow"><div class="t">' + esc(p.rel_path.split('/').pop()) + '</div><div class="d">' + esc(p.status) + (p.error ? ': ' + esc(p.error) : '') + '</div></span></li>').join('') + '</ul>';
   }
-  view.innerHTML = h + '<p class="credits">Pictures and descriptions: TVmaze, IMDb, Wikipedia and Wikidata. Ratings: IMDb, Rotten Tomatoes.</p></div>';
+  view.innerHTML = h + '<p class="credits">Pictures and descriptions: TVmaze, IMDb, Wikipedia and Wikidata. Ratings: IMDb, Rotten Tomatoes. Books: Audible.</p></div>';
+  window.Books.wireSettings(view);
   $('#rescan').addEventListener('click', async () => { await post('/api/rescan', {}); toast('Looking…'); setTimeout(() => route(), 3000); });
 }
 
@@ -752,7 +757,7 @@ document.addEventListener('contextmenu', (ev) => { if (ev.target.closest('.ep[da
 // ---------- the frame: tab bar, top bar, router
 function frame() {
   $('#gear').innerHTML = I('sliders');
-  $('#tabs').innerHTML = [['#/', 'home', 'Home'], ['#/drive', 'drive', 'Drive'], ['#/downloads', 'download', 'Downloads'], ['#/about', 'sliders', 'Settings']]
+  $('#tabs').innerHTML = [['#/', 'home', 'Home'], ['#/books', 'book', 'Books'], ['#/drive', 'drive', 'Drive'], ['#/downloads', 'download', 'Downloads'], ['#/about', 'sliders', 'Settings']]
     .map(([href, ic, word]) => '<a href="' + href + '">' + I(ic) + word + '</a>').join('');
   const top = $('#top');
   const onScroll = () => top.classList.toggle('solid', window.scrollY > 40 || !view.querySelector('.hero'));
@@ -764,7 +769,11 @@ const topBar = frame();
 async function route(fresh = false, restoreY = null) {
   const hash = location.hash || '#/';
   const [, page, id] = hash.split('/');
-  const section = '#/' + (page && ['drive', 'downloads', 'about'].includes(page) ? page : '');
+  const room = ['books', 'book', 'listen'].includes(page);
+  const section = '#/' + (room ? 'books' : ['drive', 'downloads', 'about'].includes(page) ? page : '');
+  document.body.classList.toggle('listening', page === 'listen');
+  window.Books.moved(room);
+  if (page === 'play') window.Books.pause();
   document.querySelectorAll('.top nav a, .tabs-bar a').forEach((a) => a.classList.toggle('on', a.getAttribute('href') === section));
   if (page !== 'play') { window.Player.stop(); document.body.classList.remove('playing'); hideToast(); }
   try {
@@ -776,6 +785,9 @@ async function route(fresh = false, restoreY = null) {
     else if (page === 'drive') await driveView();
     else if (page === 'downloads') await downloads(!navigator.onLine);
     else if (page === 'about') await about();
+    else if (page === 'books') await window.Books.page();
+    else if (page === 'book') await window.Books.bookPage(id);
+    else if (page === 'listen') await window.Books.listen(id);
     else location.hash = '#/';
   } catch (e) { errorView(e); }
   if (page !== 'play' && restoreY != null) {
@@ -794,12 +806,14 @@ window.Offline.onChange(() => {
   repaint = setTimeout(() => {
     const h = location.hash;
     if (h === '#/downloads') downloads(!navigator.onLine).catch(() => {});
+    else if (h.startsWith('#/book/')) window.Books.repaintDownload();
     else if (h.startsWith('#/show') || h.startsWith('#/film') || h.startsWith('#/episode')) route();
   }, 500);
 });
 
 window.Catfin = { get, post, toast, hideToast, esc, clock, bytes, epLabel, device, route, NoNetwork, stillOf, minutes, ask,
-  sheet, waitFor: (item) => { driveRate = item.drive_rate || 0; return waitFor(item.size); }, prefs, setPrefs: (p) => { prefsCache = p; }, host: () => HOST };
+  sheet, waitFor: (item) => { driveRate = item.drive_rate || 0; return waitFor(item.size); }, prefs, setPrefs: (p) => { prefsCache = p; }, host: () => HOST,
+  menu, ring, stars, paint, plural, download, dropDownload, THIS };
 // the server's name from its config (the last one known is used meanwhile, and offline)
 prefs().then((p) => {
   if (!p.server_name || p.server_name === HOST) return;
@@ -826,7 +840,7 @@ window.addEventListener('hashchange', (e) => {
 // goes to Home instead of out of the app
 (function homeUnderneath() {
   const start = location.hash || '#/';
-  if (start !== '#/' && /^#\/(play|show|film|episode)\//.test(start) && history.length <= 2) {
+  if (start !== '#/' && /^#\/(play|show|film|episode|book|listen)\//.test(start) && history.length <= 2) {
     history.replaceState(null, '', '#/');
     history.pushState(null, '', start);
     trail.push('#/');
@@ -842,5 +856,5 @@ function goBack(fallback) {
 window.Catfin.goBack = goBack;
 route(true);
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js').then(() => { window.Offline.resume(); window.Offline.flush(); }).catch(() => {});
+  navigator.serviceWorker.register('/sw.js').then(() => { window.Offline.resume(); window.Offline.flush(); window.Books.sendMarks(); }).catch(() => {});
 }

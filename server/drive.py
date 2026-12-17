@@ -211,7 +211,7 @@ def status():
 
 
 def server_bytes():
-    return (db.row("SELECT COALESCE(SUM(size),0) n FROM files") or {"n": 0})["n"]
+    return (db.row("SELECT COALESCE(SUM(size),0) n FROM files WHERE role<>'audio'") or {"n": 0})["n"]
 
 
 def free_bytes(data):

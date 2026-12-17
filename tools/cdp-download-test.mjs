@@ -1,5 +1,5 @@
 // Drives headless Chrome over DevTools to test Catfin's phone downloads against the local dev server:
-// download an episode, go offline, play and seek it from the device, save a position offline, come back online.
+// download an episode (or an audiobook), go offline, play and seek it from the device, save a position offline, come back online.
 import { spawn } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -57,6 +57,8 @@ try {
   log('sw controller (reload)', await js('!!navigator.serviceWorker.controller'));
   log('backgroundFetch present', await js('navigator.serviceWorker.ready.then(r => !!r.backgroundFetch)'));
   log('supported()', await js('window.Offline.supported()'));
+  const book = await js(`fetch('/api/item/${ITEM}').then(r => r.json()).then(d => d.kind === 'book')`);
+  const player = book ? 'window.Books._el' : "document.querySelector('video')";
   log('start download', await js(`window.Offline.start('${ITEM}').then(() => 'started', e => 'error: ' + e.message)`));
   let state;
   for (let i = 0; i < 120; i++) {
@@ -70,15 +72,16 @@ try {
 
   // offline: no network for the page
   await send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
-  await send('Page.navigate', { url: BASE + '/#/play/' + ITEM });
+  await send('Page.navigate', { url: BASE + (book ? '/#/listen/' : '/#/play/') + ITEM });
   await sleep(4000);
   log('offline: api reachable?', await js("fetch('/api/home').then(() => true, () => false)"));
-  log('offline: video', await js(`(async () => { const v = document.querySelector('video'); if (!v) return document.querySelector('main').innerText.slice(0, 200);
+  log('offline: player', await js(`(async () => { const v = ${player}; if (!v || !v.currentSrc) return document.querySelector('main').innerText.slice(0, 400);
       v.muted = true; await v.play().catch(e => String(e)); await new Promise(r => setTimeout(r, 1500));
       v.currentTime = 60; await new Promise(r => setTimeout(r, 6000));
       return { src: v.currentSrc.replace(location.origin, ''), t: Math.round(v.currentTime), paused: v.paused, err: v.error && v.error.code, ready: v.readyState,
-               title: document.querySelector('.player .title').textContent }; })()`));
-  await js('document.querySelector("video").pause()');
+               title: document.querySelector('.player .title, .listen h1').textContent, cover: (document.querySelector('.lart img') || {}).naturalWidth }; })()`));
+  if (book) log('offline: bookmark', await js("document.querySelector('[data-l=mark]').click(), localStorage.getItem('catfin.marks')"));
+  await js(player + '.pause()');
   await sleep(1500);
   log('offline: pending saves', await js("JSON.parse(localStorage.getItem('catfin.pending') || '{}')"));
   log('offline: downloads page', await js(`(async () => { location.hash = '#/'; await new Promise(r => setTimeout(r, 2500)); return document.querySelector('main').innerText.slice(0, 160); })()`));
@@ -89,6 +92,7 @@ try {
   await js("window.Offline.flush()");
   await sleep(1500);
   log('online: pending after', await js("JSON.parse(localStorage.getItem('catfin.pending') || '{}')"));
+  if (book) log('online: bookmarks', await js(`fetch('/api/item/${ITEM}').then(r => r.json()).then(d => d.bookmarks.map(m => Math.round(m.position)))`));
   log('online: server has position', await js(`fetch('/api/item/${ITEM}').then(r => r.json()).then(d => Math.round(d.position))`));
   log('delete download', await js(`(async () => { const d = window.Offline.byItem('${ITEM}'); await window.Offline.remove(d.fid);
       const k = await (await caches.open('catfin-offline')).keys(); return { left: k.length, meta: window.Offline.byItem('${ITEM}') }; })()`));

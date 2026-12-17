@@ -5,7 +5,8 @@ import time
 
 CHUNK = 256 * 1024
 TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".mkv": "video/x-matroska",
-         ".mov": "video/quicktime", ".vtt": "text/vtt; charset=utf-8", ".ts": "video/mp2t"}
+         ".mov": "video/quicktime", ".vtt": "text/vtt; charset=utf-8", ".ts": "video/mp2t",
+         ".m4b": "audio/mp4", ".m4a": "audio/mp4", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".opus": "audio/ogg", ".flac": "audio/flac", ".aac": "audio/aac"}
 
 
 def parse_range(header, size):

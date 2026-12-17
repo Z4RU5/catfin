@@ -1,11 +1,11 @@
 // Catfin's service worker.
 // - The app's shell: network first, the cached copy when offline (so the app opens without the network).
-// - Phone downloads: /offline/<file id> (and /offline/<file id>/<n>.vtt) are answered from Cache Storage, with range
+// - Phone downloads: /offline/<file id> (and /offline/<file id>/<n>.vtt, .../cover.jpg) are answered from Cache Storage, with range
 //   requests sliced out of the stored file, so the same <video> plays them. Background Fetch downloads land here.
 // - Everything else, above all /media, /subs and /api, goes straight to the server untouched.
-const SHELL = 'catfin-shell-v6';
+const SHELL = 'catfin-shell-v7';
 const OFFLINE = 'catfin-offline';
-const FILES = ['/', '/app.js', '/app.css', '/player.js', '/cast.js', '/stream.js', '/offline.js', '/icons.js', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png'];
+const FILES = ['/', '/app.js', '/app.css', '/player.js', '/cast.js', '/stream.js', '/offline.js', '/books.js', '/books.css', '/icons.js', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));

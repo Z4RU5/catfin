@@ -1,4 +1,4 @@
-// Catfin's phone downloads: an episode or film kept inside the installed app, to watch without the network.
+// Catfin's phone downloads: an episode, a film or an audiobook kept inside the installed app, for when there is no network.
 // The videos live in Cache Storage ('catfin-offline', keyed /offline/<file id>), where the service worker answers the
 // player's range requests from them. What is downloaded (titles, numbers, sizes, where you are) is kept in
 // localStorage. Chrome's Background Fetch carries a download on (with a notification) when the app is closed;
@@ -76,15 +76,17 @@ window.Offline = (() => {
       episode_title: it.episode_title, year: it.year, stereo: it.stereo, duration: f.duration || it.duration, size: f.size,
       mime: f.mime || 'video/mp4', vcodec: f.vcodec, acodec: f.acodec, subs, next: it.next, position: it.position || 0,
       watched: it.watched, segments: it.segments || {}, state: 'downloading', at: Date.now(),
+      book: it.kind === 'book' ? { author: it.author, narrator: it.narrator, series: it.series, year: it.year, summary: it.summary, stars: it.stars, cover: it.cover, tint: it.tint,
+        chapters: it.chapters, bookmarks: it.bookmarks, rating: it.rating } : undefined,
     });
-    const urls = ['/media/' + f.id].concat(subs.map((s) => s.url));
+    const urls = ['/media/' + f.id].concat(subs.map((s) => s.url), it.cover ? [it.cover] : []);
     const reg = await navigator.serviceWorker.ready;
     if (reg.backgroundFetch) {
       try {
         const bf = await reg.backgroundFetch.fetch('dl-' + f.id, urls, {
           title: (it.show ? it.show.title + ' ' + Catfin.epLabel(it) : it.title) + ' · Catfin',
           icons: [{ src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' }],
-          downloadTotal: f.size + subs.length * 2 * 1024 * 1024,
+          downloadTotal: f.size + (urls.length - 1) * 2 * 1024 * 1024,  // (a ceiling: one byte over and Chrome stops it)
         });
         follow(bf, f.id, f.size);
         return;
@@ -168,11 +170,13 @@ window.Offline = (() => {
   // positions: kept on the phone for downloads, and queued for the server while offline
   function savePosition(itemId, position, duration, watched) {
     const d = byItem(itemId);
-    if (d) put(d.fid, { position, watched: watched || d.watched });
+    if (d) put(d.fid, { position, watched: d.kind === 'book' && !position ? watched : watched || d.watched });
   }
   function queue(body) {
     const p = load(PENDING);
+    const before = p[body.item];
     p[body.item] = Object.assign({}, body, { at: Date.now() });
+    if (before && before.heard) p[body.item].heard = (body.heard || 0) + before.heard;  // (the time listened adds up)
     store(PENDING, p);
   }
   let flushing = false;
@@ -182,7 +186,7 @@ window.Offline = (() => {
     try {
       const p = load(PENDING);
       for (const [item, body] of Object.entries(p)) {
-        await Catfin.post('/api/progress', { item, position: body.position, duration: body.duration, device: body.device, base: body.base });
+        await Catfin.post('/api/progress', { item, position: body.position, duration: body.duration, device: body.device, base: body.base, heard: body.heard, day: body.day });
         const now = load(PENDING);
         if (now[item] && now[item].at === body.at) { delete now[item]; store(PENDING, now); }
       }
@@ -202,6 +206,6 @@ window.Offline = (() => {
   });
   window.addEventListener('online', () => { flush(); pickUp(); });
 
-  return { all, byItem, ready, progress, start, remove, resume, onChange, savePosition, queue, flush, space, supported,
+  return { patch: put, all, byItem, ready, progress, start, remove, resume, onChange, savePosition, queue, flush, space, supported,
     want, unwant, wanted, wants, pickUp };
 })();

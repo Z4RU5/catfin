@@ -8,10 +8,13 @@ to the internet, and a phone never does: every picture is saved on the server an
   Films    IMDb's suggestion lookup (poster, IMDb id), Wikidata (Wikipedia article, genres, Rotten Tomatoes score),
            Wikipedia (the description); the background is a frame from the film itself (the left eye of a 3D one)
   Ratings  IMDb's own rating files (datasets.imdbws.com, for personal use), refreshed weekly: shows, films, episodes
+  Books    Audible's public catalogue: the series, the description, the narrator, the chapter names (laid over the file's
+           own chapters only when the two really are the same recording), and a cover where the file has none
   Intros   TheIntroDB, and the episodes' own sound, for Skip intro and Skip recap (segments.py)
 
   catfin_meta.py --config /etc/catfin/config.json [--refresh <item id>] [--all]
-A wrong match is fixed in <data>/meta/overrides.json: {"<item id>": {"tvmaze": 123}} or {"<item id>": {"imdb": "tt..."}}.
+A wrong match is fixed in <data>/meta/overrides.json: {"<item id>": {"tvmaze": 123}} or {"<item id>": {"imdb": "tt..."}},
+a book with {"<item id>": {"audible": "B0...", "shop": "co.uk"}}.
 """
 import argparse
 import csv
@@ -32,6 +35,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import books  # noqa: E402
 import db  # noqa: E402
 import segments  # noqa: E402
 
@@ -383,6 +387,80 @@ def film_stories():
         db.run("UPDATE items SET meta_json=? WHERE id=?", (json.dumps(m), f["id"]))
 
 
+# ---------- audiobooks (Audible's catalogue: open, no account)
+SHOPS = ("co.uk", "com")
+
+
+def audible(shop, path, **query):
+    return get("https://api.audible.%s/1.0/%s?%s" % (shop, path, urllib.parse.urlencode(query))) or {}
+
+
+def find_book(it, own):
+    """(shop, product) of the same recording: the title must fit, and the narrator or the length."""
+    about = dict(response_groups="product_desc,product_attrs,media,contributors,series,rating", image_sizes="1000")
+    ov = overrides().get(it["id"], {})
+    asin = ov.get("audible") or own.get("asin")
+    if asin:
+        shops = (ov["shop"],) if ov.get("shop") in SHOPS else SHOPS
+        for shop in shops:
+            p = audible(shop, "catalog/products/" + urllib.parse.quote(asin), **about).get("product") or {}
+            if p.get("title"):
+                return shop, p
+    f = db.row("SELECT duration FROM files WHERE item_id=? AND role='audio'", (it["id"],)) or {}
+    minutes = (f.get("duration") or 0) / 60
+    narrators = {w.strip().lower() for w in re.split(r"[,;/&]", own.get("narrator") or "") if w.strip()}
+    for shop in SHOPS:
+        ask = {"title": own.get("title") or it["title"], "num_results": 10, "products_sort_by": "Relevance", **about}
+        if own.get("author"):
+            ask["author"] = own["author"]
+        good = []
+        for p in audible(shop, "catalog/products", **ask).get("products") or []:
+            if not same(books.clean(p.get("title"))[0], own.get("title") or it["title"]):
+                continue
+            off = abs((p.get("runtime_length_min") or 0) - minutes) / max(minutes, 1)
+            reads = bool(narrators & {n.get("name", "").lower() for n in p.get("narrators") or []})
+            if (reads and off < 0.15) or off < 0.02:
+                good.append((not reads, off, len(good), p))
+        if good:
+            return shop, min(good)[3]
+    return None, None
+
+
+def fetch_book(it):
+    m = meta_of(it)
+    own = m.get("file") or {}
+    shop, p = find_book(it, own)
+    m.update({"looked": True, "none": not p})
+    if not p:
+        put_meta(it["id"], m)
+        log("no match for the book", it["title"])
+        return
+    name, n = books.clean(p.get("title"))
+    of = [s for s in p.get("series") or [] if s.get("title")]  # (a book can be in two: the one its title speaks of)
+    series = next((s for s in of if s["title"].lower() in name.lower()), of[0] if of else None)
+    if series:
+        first = re.match(r"\d+(?:\.\d+)?", str(series.get("sequence") or ""))
+        series = {"name": books.clean(series["title"])[0], "n": float(first.group(0)) if first else n or own.get("n")}
+    stars = (p.get("rating") or {}).get("overall_distribution") or {}
+    m.update({"src": "audible", "asin": p["asin"], "name": name, "series": series,
+              "author": ", ".join(a["name"] for a in (p.get("authors") or [])[:3]) or None,
+              "narrator": ", ".join(a["name"] for a in (p.get("narrators") or [])[:3]) or None,
+              "summary": text(re.sub(r"</p>\s*<p>|<br\s*/?>", "\n\n", p.get("publisher_summary") or "")), "publisher": p.get("publisher_name"),
+              "year": int(p["release_date"][:4]) if p.get("release_date") else None,
+              "stars": round(stars["average_rating"], 1) if stars.get("average_rating") else None, "votes": stars.get("num_ratings")})
+    f = db.row("SELECT duration, probe_json FROM files WHERE item_id=? AND role='audio'", (it["id"],))
+    info = (audible(shop, "content/%s/metadata" % p["asin"], response_groups="chapter_info").get("content_metadata") or {}).get("chapter_info") or {}
+    web = [{"start": c["start_offset_ms"] / 1000, "title": c.get("title") or ""} for c in info.get("chapters") or []]
+    found = books.match_chapters(json.loads(f["probe_json"]).get("chapters") or [], f["duration"], web, (info.get("runtime_length_ms") or 0) / 1000)
+    m["chapters"] = found
+    pic = (p.get("product_images") or {}).get("1000")
+    if pic and not m.get("cover"):
+        m["cover"] = books.save_cover(DATA, it["id"], get(pic, binary=True))
+        m["tint"] = books.tint(DATA, it["id"]) if m["cover"] else None
+    put_meta(it["id"], m)
+    log("book", it["title"], "->", name, p["asin"], "with chapter names" if found else "without chapter names")
+
+
 # ---------- backgrounds and stills from the videos themselves, where the internet had none
 def frames():
     for it in db.rows("SELECT * FROM items WHERE kind IN ('film','show') AND missing=0"):
@@ -446,12 +524,14 @@ def run(data, force_ids=(), everything=False):
     if os.path.exists(req):
         os.remove(req)
     force_ids = set(force_ids)
-    for it in db.rows("SELECT * FROM items WHERE kind IN ('show','film') AND missing=0 ORDER BY added_at"):
+    for it in db.rows("SELECT * FROM items WHERE kind IN ('show','film','book') AND missing=0 ORDER BY added_at"):
         if not (everything or due(it, force_ids)):
             continue
         try:
             if it["kind"] == "show":
                 fetch_show(it, force=everything or it["id"] in force_ids)
+            elif it["kind"] == "book":
+                fetch_book(it)
             else:
                 fetch_film(it)
         except Exception as e:  # noqa: BLE001 - one title must not stop the others

@@ -105,7 +105,7 @@ def _scan(data, do_probe):
                   ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id, size=excluded.size, mtime=excluded.mtime""",
                (fid, owner[0], rel, "subtitle", st.st_size, st.st_mtime, "library/" + rel))
     # what's gone from the server: its file rows go (the item stays while the drive still has it)
-    gone = [r["id"] for r in db.rows("SELECT id FROM files") if r["id"] not in seen]
+    gone = [r["id"] for r in db.rows("SELECT id FROM files WHERE role<>'audio'") if r["id"] not in seen]
     for fid in gone:
         db.run("DELETE FROM files WHERE id=?", (fid,))
     update_missing()

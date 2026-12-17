@@ -1,6 +1,6 @@
 # Catfin
 
-A small media server for your own series and films, made as an alternative to Jellyfin, Plex and Emby for one person
+A small media server for your own series, films and audiobooks, made as an alternative to Jellyfin, Plex and Emby for one person
 who wanted none of them: no accounts, no login screen, no third-party server software, no telemetry.
 
 Catfin runs on a home server (any Linux box with systemd), is reached only over [Tailscale](https://tailscale.com),
@@ -40,9 +40,16 @@ that installs to a phone's home screen from Chrome; nothing comes from an app st
   plug is pulled) and says how long it takes; "Free up space" takes that copy away again. "Always have the next 3
   episodes ready" does it by itself for a series. The drive is never written to.
 - **Downloads to the phone**, to watch offline; the place you reach offline is sent back when you are online again.
+- **Audiobooks, in a room of their own.** The Books page takes its colour from the cover of the book you are in, and shows
+  where you are: the whole book as a line with a piece for every chapter, each as long as the chapter. The player has skips
+  of 10 to 60 seconds both ways, chapters, speed from 0.5 to 3, bookmarks with notes, a small step back after a pause, and a sleep timer (minutes or
+  the end of the chapter) that fades out and goes on again if you press play soon after. The next day, play asks where to go on:
+  some minutes after you set the timer (about when you dozed off), where you set it, or where it stopped. All of it can be set, per device, in Settings. A big jump can be taken back. Books go on playing while you look around the rest of the app, with
+  lock-screen controls, and download to the phone like a film does. The place follows you between devices; the week's listening time
+  is kept too.
 - **Posters, stills, descriptions and ratings** (IMDb, Rotten Tomatoes) from open sources that need no account or API
-  key: TVmaze, IMDb's public rating files and title lookup, Wikidata and Wikipedia (and TheIntroDB for the skip
-  buttons). Only the server fetches them; your
+  key: TVmaze, IMDb's public rating files and title lookup, Wikidata and Wikipedia (TheIntroDB for the skip
+  buttons, Audible's public catalogue for books: description, series, and chapter names where the file has only numbers). Only the server fetches them; your
   phone only ever talks to your server.
 
 ## How it is built
@@ -91,6 +98,13 @@ next to it (it is in `.gitignore`), then `powershell -File deploy.ps1` (add `-Ow
 2. Write it to `/etc/catfin/usb.env` as `CATFIN_USB_UUID=<uuid>` and run `setup.sh` again: it installs a udev rule.
 3. From then on, plugging the drive in mounts it read-only and lists its `media` folder; the app shows what is on it.
 
+### Audiobooks
+
+Put them in `/srv/data/catfin/books/`, then Settings ▸ "Look for new files". An `.m4b` is a book of its own (a folder may hold
+a whole series); a folder of MP3s or other sound files is one book, joined once into one file with a chapter for each (folders
+called `CD1`, `Disc 2` inside it belong together). Title, author, narrator, cover and chapters come from the file; a picture
+next to the files is used as the cover if the book has none of its own.
+
 ### Configuration
 
 `/etc/catfin/config.json` (written by `setup.sh`):
@@ -101,7 +115,8 @@ next to it (it is in `.gitignore`), then `powershell -File deploy.ps1` (add `-Ow
 ```
 
 `server_name` is what the app calls the server ("Plug the drive into homebox"). A wrong poster or match is fixed in
-`/srv/data/catfin/meta/overrides.json`: `{"<item id>": {"tvmaze": 123}}` or `{"<item id>": {"imdb": "tt0000000"}}`.
+`/srv/data/catfin/meta/overrides.json`: `{"<item id>": {"tvmaze": 123}}` or `{"<item id>": {"imdb": "tt0000000"}}`;
+a book: `{"<item id>": {"audible": "B000000000", "shop": "com"}}` (`com` or `co.uk`).
 
 ## Trying it on a PC
 
@@ -121,13 +136,14 @@ python server/catfin.py --dev --data <a folder with a library/ folder inside>
 - Video that browsers can't decode at all (MPEG-4 Part 2, VC-1 and the like) is not re-encoded.
 - Casting: the Chromecast must be on the server's home network. Older ones (before Ultra and Google TV) play H.264
   only, so HEVC, AV1 and 10-bit video is refused there with a message.
+- Audiobooks play on the phone or computer, not on a Chromecast; copy-protected ones (`.aax`) are not read.
 - Only text subtitles are converted; picture subtitles (PGS, VobSub) are skipped.
 
 ## Data sources
 
 Series data and pictures come from [TVmaze](https://www.tvmaze.com) (CC BY-SA). Ratings come from IMDb's public
 [datasets](https://developer.imdb.com/non-commercial-datasets/) (for personal, non-commercial use), film data from
-[Wikidata](https://www.wikidata.org) and [Wikipedia](https://www.wikipedia.org). Catfin is not affiliated with any of
+[Wikidata](https://www.wikidata.org) and [Wikipedia](https://www.wikipedia.org), book data from Audible's catalogue. Catfin is not affiliated with any of
 them. It plays files you put on your own disk; what you put there is up to you.
 
 ## License

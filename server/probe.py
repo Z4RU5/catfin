@@ -86,11 +86,12 @@ def language_name(lang, title=None):
     return name
 
 
-def ffprobe(path):
+def ffprobe(path, chapters=False):
     exe = shutil.which("ffprobe")
     if not exe:
         raise OSError("ffprobe is not installed")
-    out = subprocess.run([exe, "-v", "error", "-show_format", "-show_streams", "-of", "json", path],
+    out = subprocess.run([exe, "-v", "error", "-show_format", "-show_streams"] + (["-show_chapters"] if chapters else [])
+                         + ["-of", "json", path],
                          capture_output=True, timeout=120)
     if out.returncode != 0:
         raise OSError(out.stderr.decode("utf-8", "replace").strip()[-300:] or "ffprobe failed")

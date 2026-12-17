@@ -1,5 +1,5 @@
 """The database: the library, the drive's remembered list and the queue of picks, per-person state, ratings, and the
-shows kept ready (keep.py).
+shows kept ready (keep.py); for the audiobooks (books.py) also bookmarks and the time listened.
 SQLite, one connection per thread, WAL."""
 import hashlib
 import os
@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS segments (
   item_id TEXT PRIMARY KEY, local TEXT, local_tried TEXT, local_at REAL, online TEXT, online_at REAL, result TEXT);
 CREATE TABLE IF NOT EXISTS keep_ready (show_id TEXT PRIMARY KEY, on_at REAL);
 CREATE TABLE IF NOT EXISTS keep_picks (item_id TEXT PRIMARY KEY, show_id TEXT, at REAL);
+CREATE TABLE IF NOT EXISTS bookmarks (
+  id TEXT PRIMARY KEY, user TEXT NOT NULL, item_id TEXT NOT NULL, position REAL NOT NULL, note TEXT, made_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS heard (
+  user TEXT NOT NULL, day TEXT NOT NULL, item_id TEXT NOT NULL, seconds REAL NOT NULL, PRIMARY KEY (user, day, item_id));
 DROP TABLE IF EXISTS import_files;
 DROP TABLE IF EXISTS import_jobs;
 DROP TABLE IF EXISTS copied;

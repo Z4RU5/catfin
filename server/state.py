@@ -11,14 +11,15 @@ import probe
 import segments
 
 WATCHED_AT = 0.90     # this share of the duration counts as watched
+BOOK_END = 90         # an audiobook counts as finished this many seconds before its end (a tenth of one is hours)
 MIN_RESUME = 30       # seconds: less than this isn't worth resuming
 
 
-def _state(user, iid):
+def place(user, iid):
     return db.row("SELECT position, duration, watched, updated_at, device FROM state WHERE user=? AND item_id=?", (user, iid))
 
 
-def _rating(user, iid):
+def rating(user, iid):
     r = db.row("SELECT rating FROM ratings WHERE user=? AND item_id=?", (user, iid))
     return r["rating"] if r else 0
 
@@ -32,17 +33,18 @@ def save_progress(user, iid, position, duration, device=None, base=None):
     phone left open in the background, or a save queued offline): it is not kept, and the newer place is sent back
     so the player can move there. The same player (same `device`, which carries a per-page id) never loses to itself."""
     it = item(iid)
-    if not it or it["kind"] not in ("episode", "film"):
+    if not it or it["kind"] not in ("episode", "film", "book"):
         raise KeyError(iid)
     position = max(0.0, float(position))
     duration = float(duration) if duration else None
     device = (device or "")[:60]
     t = db.now()
-    old = _state(user, iid)
+    old = place(user, iid)
     if base is not None and old and old["updated_at"] > float(base) and old["device"] != device:
         return {"stale": True, "position": old["position"], "watched": bool(old["watched"]),
                 "updated_at": old["updated_at"], "device": old["device"]}
-    watched = 1 if (duration and position >= WATCHED_AT * duration) else (old["watched"] if old else 0)
+    over = duration and position >= (duration - BOOK_END if it["kind"] == "book" else WATCHED_AT * duration)
+    watched = 1 if over else (old["watched"] if old else 0)
     newly = watched and not (old and old["watched"])
     db.run("""INSERT INTO state (user, item_id, position, duration, watched, watched_at, updated_at, device)
               VALUES (?,?,?,?,?,?,?,?)
@@ -150,7 +152,7 @@ def title_of(it):
 
 
 def _brief(user, it):
-    st = _state(user, it["id"]) or {}
+    st = place(user, it["id"]) or {}
     f = main_file(it["id"]) or {}
     d = db.row("SELECT duration, size FROM drive_files WHERE item_id=? AND role='video' AND present=1 ORDER BY size DESC", (it["id"],)) or {}
     where = drive.where(it["id"])
@@ -158,7 +160,7 @@ def _brief(user, it):
            "episode_title": it["episode_title"], "year": it["year"], "stereo": it["stereo"],
            "duration": st.get("duration") or f.get("duration") or d.get("duration"),
            "position": st.get("position", 0), "watched": bool(st.get("watched")), "updated_at": st.get("updated_at"),
-           "device": st.get("device"), "rating": _rating(user, it["id"]), "status": f.get("status"), "playable": bool(f) and _playable(f), "where": where,
+           "device": st.get("device"), "rating": rating(user, it["id"]), "status": f.get("status"), "playable": bool(f) and _playable(f), "where": where,
            "file_id": f.get("id"), "size": f.get("size") or d.get("size"), "mime": f.get("mime")}
     out.update(info(it))
     if where in ("copying", "queued", "failed"):
@@ -184,7 +186,7 @@ def neighbours(it):
 
 def item_view(user, iid):
     it = item(iid)
-    if not it or it["kind"] == "show":
+    if not it or it["kind"] not in ("episode", "film"):
         return None
     prev, nxt = neighbours(it)
     out = _brief(user, it)
@@ -206,7 +208,7 @@ def show_view(user, sid):
     for e in eps:
         seasons.setdefault(e["season"], []).append(e)
     up = _up_next(eps)
-    return {**info(show), "id": sid, "kind": "show", "title": title_of(show), "rating": _rating(user, sid),
+    return {**info(show), "id": sid, "kind": "show", "title": title_of(show), "rating": rating(user, sid),
             "watched": sum(e["watched"] for e in eps), "total": len(eps),
             "on_server": sum(e["where"] == "server" for e in eps), "drive_connected": drive.connected(),
             "drive_rate": drive.rate(), "keep_ready": keep.is_on(sid), "keep": dict(zip(("ahead", "after"), keep.settings())),
@@ -235,7 +237,7 @@ def home(user):
         watched = sum(e["watched"] for e in eps)
         shows.append({**info(s), "id": s["id"], "kind": "show", "title": title_of(s), "watched": watched, "total": len(eps),
                       "on_server": sum(e["where"] == "server" for e in eps), "busy": any(e["where"] in ("copying", "queued") for e in eps),
-                      "seasons": len({e["season"] for e in eps}), "rating": _rating(user, s["id"])})
+                      "seasons": len({e["season"] for e in eps}), "rating": rating(user, s["id"])})
         touched = [e for e in eps if e["updated_at"]]
         if not touched:
             continue
