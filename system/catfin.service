@@ -38,7 +38,8 @@ IPAddressAllow=localhost
 SystemCallArchitectures=native
 UMask=0027
 MemoryMax=1G
-TasksMax=128
+# (ffmpeg takes about four threads per subtitle track, and a film can have 50 of them)
+TasksMax=512
 
 [Install]
 WantedBy=multi-user.target

@@ -2,6 +2,7 @@
 
   python -m unittest discover -s tests       (run in the app folder)
 """
+import contextlib
 import hashlib
 import io
 import json
@@ -22,6 +23,7 @@ import catfin  # noqa: E402
 import catfin_drive  # noqa: E402
 import catfin_meta  # noqa: E402
 import catfin_stalls  # noqa: E402
+import convert  # noqa: E402
 import db  # noqa: E402
 import drive  # noqa: E402
 import keep  # noqa: E402
@@ -398,6 +400,53 @@ class Segments(unittest.TestCase):
         self.assertIn("intro", state.item_view("me", e2)["segments"])
         self.assertFalse(segments.wanted())
         segments.run(self.data, lambda url: self.fail("asked again too soon"))  # nothing new: nothing asked or redone
+
+
+class Converter(unittest.TestCase):
+    """Preparing a file, with a stand-in for ffmpeg that only notes its outputs."""
+
+    def run_with(self, fails):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        db.open_db(os.path.join(d, "catfin.db"))
+        self.addCleanup(db.close)
+        db.run("INSERT INTO items (id, kind, key, title, sort_title, added_at) VALUES ('i', 'film', 'film:x', 'Film', 'film', 0)")
+        subs = [{"index": 2 + n, "lang": lang, "text": True} for n, lang in enumerate(("eng", "fre", "ger"))]
+        db.run("INSERT INTO files (id, item_id, rel_path, role, status, vcodec, acodec, duration, probe_json) VALUES "
+               "('v', 'i', 'Film.mkv', 'video', 'needs_convert', 'h264', 'dts', 100, ?)", (json.dumps({"subs": subs}),))
+        db.run("INSERT INTO files (id, item_id, rel_path, role, status) VALUES ('s', 'i', 'Film.fr.srt', 'subtitle', 'ok')")
+        runs, real = [], convert._ffmpeg
+
+        def fake(args, duration, on_progress):
+            outs = [a for a in args if a.endswith(".tmp")]
+            runs.append(len(outs))
+            if fails(outs):
+                raise OSError("no")
+            for o in outs:
+                open(o, "w").close()
+        convert._ffmpeg = fake
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                convert.convert(d, db.row("SELECT * FROM files WHERE id='v'"))
+        finally:
+            convert._ffmpeg = real
+        f = db.row("SELECT * FROM files WHERE id='v'")
+        return runs, f["status"], [v["lang"] for v in json.loads(f["probe_json"])["vtt"]]
+
+    def test_one_pass_and_the_file_beside_it_first(self):
+        runs, status, langs = self.run_with(lambda outs: False)
+        self.assertEqual((runs, status), ([4, 1], "converted"))  # the video and three subtitles, then the file beside it
+        self.assertEqual(langs, ["fr", "eng", "fre", "ger"])
+
+    def test_video_and_subtitles_apart_when_together_fails(self):
+        runs, status, langs = self.run_with(lambda outs: len(outs) > 3)
+        self.assertEqual((runs, status), ([4, 1, 3, 1], "converted"))
+        self.assertEqual(langs, ["fr", "eng", "fre", "ger"])
+
+    def test_one_at_a_time_as_the_last_resort(self):
+        runs, status, langs = self.run_with(lambda outs: len(outs) > 1)
+        self.assertEqual((runs, status), ([4, 1, 3, 1, 1, 1, 1], "converted"))
+        self.assertEqual(sorted(langs), ["eng", "fr", "fre", "ger"])
 
 
 class Drive(unittest.TestCase):

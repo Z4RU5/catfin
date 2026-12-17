@@ -12,6 +12,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 
@@ -220,6 +221,25 @@ def subtitles(data, f):
     db.run("UPDATE files SET probe_json=? WHERE id=?", (json.dumps(info), f["id"]))
 
 
+def convert(data, f):
+    """One file: everything in one read of it. When that fails (a damaged subtitle track, say) the video alone, then the
+    subtitles together, and only when those fail too one at a time: a read of the whole file each, hours for a large one
+    with 50 of them."""
+    try:
+        return prepare(data, f)
+    except OSError as e:
+        print("one pass failed:", f["rel_path"], "|", e, file=sys.stderr, flush=True)
+    f = db.row("SELECT * FROM files WHERE id=?", (f["id"],))
+    if f["status"] in ("needs_convert", "converting"):
+        remux(data, f)
+        f = db.row("SELECT * FROM files WHERE id=?", (f["id"],))
+        try:
+            return prepare(data, f)
+        except OSError:
+            pass
+    subtitles(data, f)
+
+
 def work(data):
     """The worker's loop (a daemon thread in the server). A job that was cut off (restart) starts again."""
     db.run("UPDATE files SET status='needs_convert', progress=NULL WHERE status='converting'")
@@ -234,15 +254,7 @@ def work(data):
             _wake.clear()
             continue
         try:
-            try:
-                prepare(data, f)  # one read of the file for everything
-            except OSError:
-                # one pass failed (a damaged subtitle track, say): the old way, one output at a time
-                f = db.row("SELECT * FROM files WHERE id=?", (f["id"],))
-                if f["status"] in ("needs_convert", "converting"):
-                    remux(data, f)
-                    f = db.row("SELECT * FROM files WHERE id=?", (f["id"],))
-                subtitles(data, f)
+            convert(data, f)
         except sqlite3.Error:
             # the database, not the file: back in the queue, tried again after a pause
             time.sleep(10)
