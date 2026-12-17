@@ -6,7 +6,8 @@
 // marks watched at 90 % (the server decides) and at the end, and counts down 10 s to the next episode when the credits start (or at the end). When another
 // device has moved on meanwhile (this page was left open in the background), it carries on from there.
 // The video comes in pieces into a large buffer of the player's own where the browser can do that (stream.js).
-// On a TV (cast.js): `video` is then a stand-in that steers the Chromecast, and the server saves the place.
+// On a TV (cast.js): `video` is then a stand-in that steers the Chromecast, the server saves the place, and the same
+// controls are laid out as a remote (app.css, "on a TV"), with the show's episodes and Stop added.
 'use strict';
 
 window.Player = (() => {
@@ -40,23 +41,26 @@ window.Player = (() => {
   }
 
   function build(view) {
-    view.innerHTML = '<div class="player"><video playsinline preload="auto"></video><div class="castview" hidden><img alt=""><p></p></div>' +
+    view.innerHTML = '<div class="player"><video playsinline preload="auto"></video><div class="castview" hidden><img alt=""></div>' +
       '<div class="ripple left"><div>' + I('replay') + '<span></span></div></div><div class="ripple right"><div>' + I('forward') + '<span></span></div></div>' +
       '<div class="spinner" hidden></div>' +
       '<div class="ui"><div class="shade"></div>' +
-      '<div class="head"><button class="pbtn" data-act="back" aria-label="Back">' + I('back') + '</button><div class="title"><b></b><span></span></div>' +
+      '<div class="head"><button class="pbtn" data-act="back" aria-label="Back">' + I('back') + '</button><div class="title"><b></b><span></span></div><p class="where" aria-live="polite"></p>' +
       '<button class="pbtn" data-act="cast" aria-label="Play on a TV" hidden>' + I('cast') + '</button></div>' +
-      '<div class="mid"><button class="pbtn" data-act="b10" aria-label="10 seconds back">' + I('replay10') + '</button>' +
+      '<div class="tvart"><div class="pic"><img alt=""></div><div class="name"><b></b><span></span></div></div>' +
+      '<div class="mid"><button class="pbtn far" data-act="b30" aria-label="30 seconds back">' + window.icon.step(-30) + '</button><button class="pbtn" data-act="b10" aria-label="10 seconds back">' + I('replay10') + '</button>' +
       '<button class="pbtn play" data-act="play" aria-label="Play">' + I('play') + '</button>' +
-      '<button class="pbtn" data-act="f10" aria-label="10 seconds forward">' + I('forward10') + '</button></div>' +
+      '<button class="pbtn" data-act="f10" aria-label="10 seconds forward">' + I('forward10') + '</button><button class="pbtn far" data-act="f30" aria-label="30 seconds forward">' + window.icon.step(30) + '</button></div>' +
       '<div class="foot"><div class="seek" role="slider" aria-label="Position" tabindex="0"><div class="track"><div class="buf"></div><div class="done"></div><div class="knob"></div></div><div class="tip"><img alt="" hidden><span></span></div></div>' +
       '<div class="times"><span class="cur">0:00</span><span class="rem"></span></div>' +
       '<div class="tools"><button class="pbtn skip30" data-act="b30" aria-label="30 seconds back">' + I('rewind') + '30 s</button>' +
       '<button class="pbtn skip30" data-act="f30" aria-label="30 seconds forward">30 s' + I('skip') + '</button><span class="gap"></span>' +
       '<button class="pbtn" data-act="mute" aria-label="Sound" hidden>' + I('volume') + '</button>' +
       '<input class="loud" type="range" min="0" max="100" aria-label="Volume" hidden>' +
-      '<button class="pbtn" data-act="cc" aria-label="Audio and subtitles" hidden>' + I('cc') + '</button>' +
-      '<button class="pbtn" data-act="next" aria-label="Next episode" hidden>' + I('next') + '</button>' +
+      '<button class="pbtn" data-act="cc" aria-label="Audio and subtitles" hidden>' + I('cc') + '<small></small></button>' +
+      '<button class="pbtn tvonly" data-act="eps">' + I('list') + '<small>Episodes</small></button>' +
+      '<button class="pbtn" data-act="next" aria-label="Next episode" hidden>' + I('next') + '<small>Next episode</small></button>' +
+      '<button class="pbtn tvonly" data-act="tvstop">' + I('x') + '<small>Stop</small></button>' +
       '<button class="pbtn" data-act="fs" aria-label="' + (matchMedia('(pointer: coarse)').matches ? 'Turn the screen' : 'Full screen') + '">' +
       I('full') + '</button></div>' +
       '<div class="vol"><button class="pbtn" data-act="mute" aria-label="Sound on the TV">' + I('volume') + '</button><input type="range" min="0" max="100" aria-label="Volume on the TV"></div></div></div>' +
@@ -123,9 +127,7 @@ window.Player = (() => {
     try { localStorage.setItem('catfin.volume', v); } catch (_) { /* this video only */ }
   }
   function louder(by) {
-    if (!casting) return setLoud((el.muted ? 0 : el.volume) + by);
-    const t = window.Cast.session();
-    if (t && t.volume !== null) window.Cast.setVolume(Math.max(0, Math.min(1, t.volume + by)));
+    if (casting) window.Cast.louder(by); else setLoud((el.muted ? 0 : el.volume) + by);
   }
 
   async function open(id, view) {
@@ -658,14 +660,23 @@ window.Player = (() => {
     root.classList.add('casting');
     const art = (item.show && item.show.art) || item.art || {};
     const pic = Catfin.stillOf(item) || art.backdrop || art.poster;
-    const img = root.querySelector('.castview img');
-    img.hidden = !pic;
-    if (pic) img.src = pic;
+    for (const img of root.querySelectorAll('.castview img, .tvart img')) {
+      img.hidden = !pic;
+      if (pic) img.src = pic;
+    }
+    const box = root.querySelector('.tvart');
+    box.classList.toggle('tall', !!pic && pic === art.poster);
+    box.querySelector('.name b').textContent = root.querySelector('.title b').textContent;
+    box.querySelector('.name span').textContent = root.querySelector('.title span').textContent;
+    box.querySelector('.pic').appendChild(root.querySelector('.skipseg'));  // (on the picture, clear of the buttons)
+    root.querySelector('[data-act=eps]').hidden = item.kind !== 'episode';
     root.querySelector('.castview').hidden = false;
     root.querySelector('.notice').hidden = true;
     root.querySelector('.mid').hidden = false;
     root.querySelector('[data-act=cast]').hidden = false;
-    root.querySelector('[data-act=cc]').hidden = !video.textTracks.length && item.file.tracks.audio.length < 2;
+    const sounds = item.file.tracks ? item.file.tracks.audio.length : 0;
+    root.querySelector('[data-act=cc]').hidden = !video.textTracks.length && sounds < 2;
+    root.querySelector('[data-act=cc] small').textContent = sounds < 2 ? 'Subtitles' : video.textTracks.length ? 'Audio & subtitles' : 'Audio';
     show(true);
     if ((window.Cast.session() || {}).item !== item.id) {
       root.querySelector('.spinner').hidden = false;
@@ -679,6 +690,7 @@ window.Player = (() => {
     casting = false;
     video = el;
     root.classList.remove('casting');
+    root.appendChild(root.querySelector('.skipseg'));
     root.querySelector('.castview').hidden = true;
     root.querySelector('.spinner').hidden = true;
   }
@@ -697,18 +709,19 @@ window.Player = (() => {
     const t = window.Cast.session();
     if (!root || !casting || !t) return;
     const busy = t.state === 'loading' || t.state === 'buffering';
-    const want = [busy, video.paused, t.muted, t.subs, t.subs_label].join();
+    const want = [busy, t.state, video.paused, t.muted, t.subs, t.subs_label].join();
     if (want !== castPainted) {  // (only what changed: a button redrawn under a finger loses the tap)
       castPainted = want;
       paintPlay();
       root.querySelector('.spinner').hidden = !busy;
-      root.querySelector('.castview p').textContent = (t.state === 'loading' ? 'Starting on ' : 'Playing on ') + t.device.name;
+      root.querySelector('.where').innerHTML = '<small>' + (t.state === 'loading' ? 'Starting on' : t.state === 'paused' ? 'Paused on' : 'Playing on') + '</small>' + Catfin.esc(t.device.name);
       root.querySelector('.vol [data-act=mute]').innerHTML = I(t.muted ? 'mute' : 'volume');
       video.textTracks.forEach((x) => { x.mode = t.subs && sameLang(x.language, t.subs) && x.label === t.subs_label ? 'showing' : 'disabled'; });
       paintCc();
     }
     const v = root.querySelector('.vol input');
-    if (t.volume !== null && document.activeElement !== v) v.value = Math.round(t.volume * 100);
+    root.querySelector('.vol').classList.toggle('none', t.volume === null);  // (a TV whose sound only its own remote changes)
+    if (t.volume !== null && !v.matches(':active')) v.value = t.muted ? 0 : Math.round(t.volume * 100);
     paintTime();
   }
   window.Cast.onChange((t, ended) => {
@@ -724,6 +737,35 @@ window.Player = (() => {
     }
     paintTv();
   });
+  // Another episode of the show, from the remote: the ones that are ready play at a tap
+  async function episodes() {
+    const it = item;
+    let d;
+    try { d = await Catfin.get('/api/show/' + it.show.id); } catch (e) { return Catfin.toast(e instanceof Catfin.NoNetwork ? 'No connection to ' + Catfin.esc(Catfin.host()) + '.' : Catfin.esc(e.message)); }
+    if (!root || item !== it) return;
+    const id = await Catfin.sheet(d.title, (box, close) => {
+      const paint = (season) => {
+        const eps = d.seasons.find((s) => s.season === season).episodes;
+        box.innerHTML = (d.seasons.length > 1 ? '<div class="seasons">' + d.seasons.map((s) => '<button data-season="' + s.season + '" class="' + (s.season === season ? 'on' : '') + '">Season ' + s.season + '</button>').join('') + '</div>' : '') +
+          '<ul class="choices plain">' + eps.map((e) => {
+          const on = e.id === it.id, ok = e.where === 'server' && e.playable;
+          const note = on ? 'On the TV now' : !ok ? 'Not ready to watch yet' : e.watched ? 'Watched' : e.position > 30 && e.duration ? Catfin.minutes(e.duration - e.position) + ' left' : Catfin.minutes(e.duration);
+          return '<li><button data-ep="' + e.id + '" class="' + (on ? 'on' : '') + '"' + (ok && !on ? '' : ' disabled') + '><span>' + e.episode + '. ' + Catfin.esc(e.episode_title || 'Episode ' + e.episode) + (note ? '<small>' + Catfin.esc(note) + '</small>' : '') + '</span>' + I('check') + '</button></li>';
+        }).join('') + '</ul>';
+        const now = box.querySelector('.choices .on'), tab = box.querySelector('.seasons .on');
+        if (now) now.scrollIntoView({ block: 'center' });
+        if (tab) tab.scrollIntoView({ inline: 'center', block: 'nearest' });
+        box.querySelectorAll('[data-season]').forEach((b) => b.addEventListener('click', () => paint(Number(b.dataset.season))));
+        box.querySelectorAll('[data-ep]').forEach((b) => b.addEventListener('click', () => close(b.dataset.ep)));
+      };
+      paint(it.season);
+    });
+    if (id && root) goTo(id);
+  }
+  async function stopTv() {
+    moving = true;  // (its "stopped" is no news here)
+    try { await window.Cast.send('stop'); } catch (_) { /* it had stopped already */ } finally { moving = false; }
+  }
   async function castButton() {
     if (!casting) {
       const at = ready ? video.currentTime : undefined;
@@ -733,8 +775,7 @@ window.Player = (() => {
     }
     const what = await window.Cast.leave();
     if (!what) return;
-    moving = true;  // (its "stopped" is no news here)
-    try { await window.Cast.send('stop'); } catch (_) { /* it had stopped already */ } finally { moving = false; }
+    await stopTv();
     if (what === 'here') { window.Cast.disconnect(); await load(item.id, true); } else back();
   }
 
@@ -784,9 +825,8 @@ window.Player = (() => {
   }
   function clearCountdown() { clearInterval(countdown); countdown = null; }
   function hideCard() { clearCountdown(); closeMenu(); if (root) root.querySelectorAll('.card-next').forEach((c) => c.remove()); }
-  async function next() {
-    if (!item || !item.next) return;
-    const id = item.next;
+  function next() { return item && item.next ? goTo(item.next) : undefined; }
+  async function goTo(id) {
     await Catfin.closeLayers();  // (the address to change is the player's own, not the panel's)
     if (!root) return;
     history.replaceState(null, '', '#/play/' + id);
@@ -873,6 +913,8 @@ window.Player = (() => {
     else if (a === 'credits') { creditsOff = true; hideCard(); }
     else if (a === 'fs') fullscreen();
     else if (a === 'cc') ccMenu();
+    else if (a === 'eps') episodes();
+    else if (a === 'tvstop') stopTv().then(back);
     else if (a === 'mute') video.muted = !video.muted;
     else if (a === 'try') start();
     else if (a === 'cast') castButton();

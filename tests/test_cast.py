@@ -155,6 +155,8 @@ class Casting(unittest.TestCase):
         self.ask("volume", level=0.2)
         self.ask("volume", muted=True)
         self.assertTrue(wait(lambda: self.tv.volume == {"level": 0.2, "muted": True}))
+        self.ask("volume", level=0.25)  # a press on louder while it is mute: the sound is back
+        self.assertTrue(wait(lambda: self.tv.volume == {"level": 0.25, "muted": False}))
         self.ask("play")
         self.assertTrue(wait(lambda: self.tv.state == "PLAYING"))
         self.ask("stop")
@@ -164,6 +166,13 @@ class Casting(unittest.TestCase):
         self.agent.session.join(5)
         with self.assertRaises(OSError):
             urllib.request.urlopen(video, timeout=2)  # the address is gone with it
+
+    def test_a_tv_whose_sound_cannot_be_changed(self):
+        self.tv.volume = {"level": 1.0, "muted": False, "controlType": "fixed"}
+        self.start()
+        self.assertIsNone(self.ask("status")["volume"])  # the app then shows no slider
+        self.assertIn("its own remote", self.agent.handle({"do": "volume", "level": 0.3})["error"])
+        self.assertNotIn("SET_VOLUME", self.tv.heard)
 
     def test_only_this_video_under_its_own_address(self):
         self.start()

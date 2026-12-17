@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -46,6 +47,7 @@ class MainActivity : Activity() {
     private var web: WebView? = null
     private var note: View? = null
     private var seen = false
+    private var casting = false
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -72,6 +74,7 @@ class MainActivity : Activity() {
         val home = Uri.parse(Web.base(this))
         root.removeAllViews()
         note = null
+        casting = false  // (the new page says so again)
         web?.destroy()
         if (BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true)
         val w = WebView(this)
@@ -200,6 +203,15 @@ class MainActivity : Activity() {
         if (w != null && note == null && w.canGoBack()) w.goBack() else moveTaskToBack(true)
     }
 
+    // While a TV plays, the volume buttons are the TV's, as with any cast app; a book playing on the phone keeps them.
+    override fun dispatchKeyEvent(e: KeyEvent): Boolean {
+        val by = when (e.keyCode) { KeyEvent.KEYCODE_VOLUME_UP -> 1; KeyEvent.KEYCODE_VOLUME_DOWN -> -1; else -> 0 }
+        val w = web
+        if (by == 0 || !casting || w == null || note != null || (BookPlayer.book != null && BookPlayer.exo.isPlaying)) return super.dispatchKeyEvent(e)
+        if (e.action == KeyEvent.ACTION_DOWN) w.evaluateJavascript("window.Native && Native.key($by)", null)
+        return true
+    }
+
     // ---------- what the page may ask for
     private fun <T> onMain(or: T, what: () -> T): T {  // (the page waits for the answer; calls come in on WebView's own thread)
         var out = or
@@ -262,6 +274,8 @@ class MainActivity : Activity() {
         @JavascriptInterface fun awake(on: Boolean) = runOnUiThread {
             if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
+
+        @JavascriptInterface fun casting(on: Boolean) = runOnUiThread { casting = on }
 
         @JavascriptInterface fun update() = thread { this@MainActivity.update() }.let { }
     }

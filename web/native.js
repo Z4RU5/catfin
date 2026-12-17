@@ -6,7 +6,7 @@
 window.Native = window.CatfinApp ? (() => {
   const A = window.CatfinApp;
   const ask = (fn, ...a) => JSON.parse(A[fn](...a));
-  let onBook = null, onDownload = null;
+  let onBook = null, onDownload = null, onVolume = null;
   return {
     version: A.version(),
     device: A.device(),
@@ -18,6 +18,9 @@ window.Native = window.CatfinApp ? (() => {
     places: () => ask('places'),  // { item: [position, duration] }: every book played on this phone, also while no page was open
     download: (job) => A.download(JSON.stringify(job)), drop: (fid) => A.drop(fid), downloads: () => ask('downloads'), room: () => A.room(),
     tint: (color) => A.tint(color), turn: (to) => A.turn(to), awake: (on) => A.awake(on), update: () => A.update(),
+    // while a TV plays, the phone's volume buttons are the TV's: key(1 or -1) for each press (an older app hasn't got this)
+    casting: (on, key) => { onVolume = on ? key : null; if (A.casting) A.casting(on); },
+    key: (by) => { if (onVolume) onVolume(by); },
     // what the app says by itself
     listen: (book) => { onBook = book; }, follow: (download) => { onDownload = download; },
     take: (s) => { if (onBook) onBook(s); },

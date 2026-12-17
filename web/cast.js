@@ -11,7 +11,7 @@ window.Cast = (() => {
   let available = false;   // does this server have the cast agent
   let listener = () => {};
   let gen = 0;             // an answer asked for before the latest command is old news
-  let hold = null;         // just pressed: { state or volume, until }, kept until the TV has followed
+  let hold = {};           // just pressed: state, volume, muted, position: { v, until }, kept until the TV has followed
   let tv = null;           // the TV this device is connected to: { id, name, t: last used }
   try { tv = JSON.parse(localStorage.getItem('catfin.tv')); } catch (_) { /* none */ }
   let seekTimer = null, volumeTimer = null, timer = null, beat = 0;
@@ -41,10 +41,8 @@ window.Cast = (() => {
     if (s) {
       s.at = performance.now();
       if (tv && tv.id === s.device.id && Date.now() - tv.t > 60e3) connect(tv);  // still in use
-      if (hold && performance.now() < hold.until) {
-        if (hold.state && ['playing', 'paused'].includes(s.state)) s.state = hold.state;
-        if (hold.volume !== undefined) s.volume = hold.volume;
-        if (hold.position !== undefined) s.position = hold.position;
+      for (const [k, h] of Object.entries(hold)) {
+        if (s.at < h.until && s.item === h.item && (k !== 'state' || ['playing', 'paused'].includes(s.state))) s[k] = h.v;
       }
     }
     run();
@@ -74,6 +72,7 @@ window.Cast = (() => {
   // while something plays: the clock every half second, the server every second
   function run() {
     paintBar();
+    volumeKeys();
     if (!s) { clearInterval(timer); timer = null; return; }
     if (timer) return;
     timer = setInterval(() => {
@@ -89,9 +88,10 @@ window.Cast = (() => {
     const p = s.position + (s.state === 'playing' ? (performance.now() - s.at) / 1000 : 0);
     return s.duration ? Math.min(p, s.duration) : p;
   }
+  const keep = (k, v, ms) => { hold[k] = { v, until: performance.now() + ms, item: s && s.item }; };
   function press(state) {
     if (s) { s.position = now(); s.at = performance.now(); s.state = state; }
-    hold = { state, until: performance.now() + 2000 };
+    keep('state', state, 2000);
     return tell(state === 'playing' ? 'play' : 'pause');
   }
   function video(item) {
@@ -107,21 +107,39 @@ window.Cast = (() => {
         if (!s) return;
         s.position = t;
         s.at = performance.now();
-        hold = { position: t, until: performance.now() + 1500 };
+        keep('position', t, 1500);
         clearTimeout(seekTimer);
         seekTimer = setTimeout(() => tell('seek', { position: t }), 300);
       },
       get muted() { return !!s && s.muted; },
-      set muted(on) { if (s) s.muted = on; tell('volume', { muted: on }); },
+      set muted(on) { if (s) s.muted = on; keep('muted', on, 2000); tell('volume', { muted: on }); },
       play: () => press('playing'),
       pause: () => press('paused'),
     };
   }
   function setVolume(level) {
     if (s) s.volume = level;
-    hold = { volume: level, until: performance.now() + 2000 };
+    keep('volume', level, 2000);
+    if (s && s.muted && level > 0) { s.muted = false; keep('muted', false, 2000); }  // (the server does the same)
     clearTimeout(volumeTimer);
     volumeTimer = setTimeout(() => tell('volume', { level }), 120);
+  }
+
+  function louder(by) {
+    if (!s || s.volume === null) return;
+    setVolume(Math.max(0, Math.min(1, Math.round((s.volume + by) * 100) / 100)));
+    listener(s, null);
+  }
+  // in the Android app: the phone's own volume buttons, on every page while the TV plays
+  let keys = false;
+  function volumeKeys() {
+    const on = !!s && s.volume !== null;
+    if (!window.Native || on === keys) return;
+    keys = on;
+    window.Native.casting(on, (by) => {
+      louder(by * 0.05);
+      if (s && !document.body.classList.contains('playing')) Catfin.toast(Catfin.esc(s.device.name) + ': sound ' + Math.round(s.volume * 100) + '%', 1200);
+    });
   }
 
   // ---------- choosing
@@ -184,6 +202,7 @@ window.Cast = (() => {
     top.setAttribute('aria-label', on ? 'Connected to ' + on.name : 'Connect to a TV');
     if (!top.firstChild) top.innerHTML = I('cast');
     const paused = s && s.state === 'paused';
+    if (s && s.duration) bar.style.setProperty('--at', (now() / s.duration * 100).toFixed(2) + '%');
     const want = s ? [s.item, s.device.id, paused].join() : on ? 'connected,' + on.id : '';
     if (want === shown) return;
     shown = want;
@@ -193,9 +212,9 @@ window.Cast = (() => {
         '<button class="pbtn" data-c="off" aria-label="Disconnect">' + I('x') + '</button>';
       return;
     }
-    bar.innerHTML = '<a href="#/play/' + s.item + '">' + I('cast') + '<span class="grow"><b>' + Catfin.esc(s.title) + '</b><span>' + Catfin.esc((s.label ? s.label + ' · ' : '') + 'on ' + s.device.name) + '</span></span></a>' +
+    bar.innerHTML = '<a href="#/play/' + s.item + '">' + (s.art ? '<img src="' + Catfin.esc(s.art) + '" alt="">' : I('cast')) + '<span class="grow"><b>' + Catfin.esc(s.title) + '</b><span>' + Catfin.esc((s.label ? s.label + ' · ' : '') + 'on ' + s.device.name) + '</span></span></a>' +
       '<button class="pbtn" data-c="toggle" aria-label="' + (paused ? 'Play' : 'Pause') + '">' + I(paused ? 'play' : 'pause') + '</button>' +
-      '<button class="pbtn" data-c="stop" aria-label="Stop">' + I('x') + '</button>';
+      '<button class="pbtn" data-c="stop" aria-label="Stop">' + I('x') + '</button><i class="at"></i>';
   }
   document.addEventListener('click', (e) => {
     const b = e.target.closest('#castbar [data-c]');
@@ -207,5 +226,5 @@ window.Cast = (() => {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   window.addEventListener('load', () => { document.getElementById('casttop').addEventListener('click', button); refresh(); });
 
-  return { refresh, send, load, video, choose, leave, setVolume, disconnect: () => connect(null), ready: () => !!s || (available && !!connected()), session: () => s, available: () => available, onChange: (fn) => { listener = fn; } };
+  return { refresh, send, load, video, choose, leave, setVolume, louder, disconnect: () => connect(null), ready: () => !!s || (available && !!connected()), session: () => s, available: () => available, onChange: (fn) => { listener = fn; } };
 })();

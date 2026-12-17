@@ -82,7 +82,8 @@ def source(data, user, iid, model=""):
         label += " · " + view["episode_title"]
     return {"item": iid, "title": show["title"] if show else view["title"], "label": label, "path": path, "mime": f["mime"] or "video/mp4",
             "stamp": stamp(path), "duration": f["duration"] or view["duration"] or 0, "subs": subs, "sub": pick_subs(f, subs),
-            "poster": poster if os.path.isfile(poster) else None, "next": view["next"],
+            "poster": poster if os.path.isfile(poster) else None,
+            "art": "/art/%s/poster.jpg" % (show["id"] if show else iid) if os.path.isfile(poster) else None, "next": view["next"],
             "position": view["position"], "watched": view["watched"]}
 
 
@@ -237,7 +238,7 @@ class Session(threading.Thread):
             on = next((s for s in v["subs"] if s["id"] == v["sub"]), None)
             return {"device": {"id": self.device["id"], "name": self.device["name"]}, "item": v["item"], "title": v["title"], "label": v["label"],
                     "state": self.phase, "position": round(self.position(), 2), "duration": v["duration"], "next": v["next"],
-                    "volume": self.volume, "muted": self.muted, "subs": on["lang"] if on else None,
+                    "volume": self.volume, "muted": self.muted, "art": v["art"], "subs": on["lang"] if on else None,
                     "subs_label": on["label"] if on else None}
 
     # --- talking to it
@@ -287,6 +288,10 @@ class Session(threading.Thread):
 
     def set_volume(self, level=None, muted=None):
         with self.lock:
+            if level is not None and self.volume is None:
+                raise Refused("The sound of %s can only be changed with its own remote." % self.device["name"])
+            if level is not None and float(level) > 0 and self.muted and muted is None:
+                muted = False  # (louder or softer also means: let me hear it)
             if level is not None:
                 self.volume = max(0.0, min(1.0, float(level)))
                 self._send(castv2.PLATFORM, castv2.NS_RECEIVER, type="SET_VOLUME", volume={"level": self.volume})
@@ -447,7 +452,9 @@ class Session(threading.Thread):
 
     def _hear_device(self, status):
         vol = status.get("volume") or {}
-        if vol.get("level") is not None:
+        if vol.get("controlType") == "fixed":  # its sound goes out at full strength: only the TV or the amplifier changes it
+            self.volume = None
+        elif vol.get("level") is not None:
             self.volume = float(vol["level"])
         self.muted = bool(vol.get("muted", self.muted))
         app = next((a for a in status.get("applications") or [] if a.get("appId") == APP and self.app_session in (None, a.get("sessionId"))), None)

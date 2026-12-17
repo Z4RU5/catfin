@@ -22,8 +22,8 @@ Android there is also a small app around it, which your own server hands out. No
   their audio fingerprints (Chromaprint, in ffmpeg) find them to the second in your own files (`server/segments.py`).
 - **Plays on a Chromecast, with your phone as the remote.** The cast button at the top of the app lists the
   Chromecasts at home; connect one, and whatever you open plays there (or use the same button in the player, in the
-  middle of something). From then on the same player steers the TV: pause, seek, skip intro, subtitles, soundtrack, next episode and
-  the TV's volume. The server does the casting, so the phone may be locked or away; the place is saved, the next
+  middle of something). From then on the player is a remote: pause, seek, skip intro, subtitles, soundtrack, another episode and
+  the TV's volume (in the Android app also with the phone's own volume buttons). The server does the casting, so the phone may be locked or away; the place is saved, the next
   episode follows by itself, and "Carry on here" brings it back to the phone. It works from any browser.
 - **A thin line under each episode's picture** shows how far you are; grey means watched.
 - **Soundtrack and subtitles per show.** Defaults in Settings (for example English, no subtitles); what you pick in
