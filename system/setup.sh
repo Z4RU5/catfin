@@ -71,13 +71,27 @@ fi
 if [ -f /etc/systemd/system/catfin-import.service ]; then
   rm -f /etc/systemd/system/catfin-import.service; did+=("removed the old catfin-import.service"); changed=1
 fi
-for u in catfin.service catfin-drive.service catfin-usb-mount.service catfin-meta.service catfin-meta.timer catfin-meta.path; do
+for u in catfin.service catfin-cast.service catfin-drive.service catfin-usb-mount.service catfin-meta.service catfin-meta.timer catfin-meta.path; do
   if ! cmp -s "$CODE/system/$u" "/etc/systemd/system/$u"; then
     install -o root -g root -m 644 "$CODE/system/$u" "/etc/systemd/system/$u"
     did+=("installed /etc/systemd/system/$u"); changed=1
   fi
 done
+# the cast agent may reach the home network and nothing else: which network that is, is read off this machine
+card="$(ip -4 route show default | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')"
+lan="$(ip -4 route show dev "${card:-none}" scope link 2>/dev/null | awk '$1 ~ /[/]/ { print $1; exit }' || true)"
+drop=/etc/systemd/system/catfin-cast.service.d/lan.conf
+if [ -z "$lan" ]; then
+  echo "no home network found: no Chromecast will be found either, until setup.sh runs again"
+elif ! grep -qsFx "IPAddressAllow=$lan" "$drop"; then
+  install -d -o root -g root -m 755 "${drop%/*}"
+  printf '[Service]\nIPAddressAllow=%s\n' "$lan" > "$drop"
+  did+=("the cast agent may reach the home network ($lan)"); changed=1
+fi
 systemctl daemon-reload
+if ! systemctl is-enabled --quiet catfin-cast; then systemctl enable --quiet catfin-cast; did+=("enabled catfin-cast"); fi
+if ! systemctl is-active --quiet catfin-cast; then systemctl start catfin-cast; did+=("started catfin-cast")
+elif [ "$changed" = 1 ]; then systemctl restart catfin-cast; did+=("restarted catfin-cast"); fi
 if ! systemctl is-enabled --quiet catfin; then systemctl enable --quiet catfin; did+=("enabled catfin"); fi
 for u in catfin-meta.timer catfin-meta.path; do
   if ! systemctl is-enabled --quiet $u; then systemctl enable --now --quiet $u; did+=("enabled $u"); fi
@@ -118,9 +132,10 @@ echo "Catfin on $(hostname):"
 if [ ${#did[@]} -eq 0 ]; then echo "  nothing to do, everything was in place"; else printf '  %s\n' "${did[@]}"; fi
 echo "  as root with the owner's login: $root_code (200 is right); as user nobody, forged: $forged (403 is right)"
 systemctl is-active catfin | sed 's/^/  service: /'
+(systemctl is-active catfin-cast || true) | sed 's/^/  cast agent: /'
 echo "  address: https://$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))'):$TS_PORT"
 [ "$root_code" = 200 ] && [ "$forged" = 403 ] || { echo "the service does not answer as it should: journalctl -u catfin"; exit 1; }
 echo
-echo "To undo: sudo tailscale serve --https=$TS_PORT off; sudo systemctl disable --now catfin;"
-echo "  sudo rm /etc/systemd/system/catfin* /etc/udev/rules.d/99-catfin-usb.rules; sudo rm -r $CODE $CONF_DIR"
+echo "To undo: sudo tailscale serve --https=$TS_PORT off; sudo systemctl disable --now catfin catfin-cast;"
+echo "  sudo rm -r /etc/systemd/system/catfin* /etc/udev/rules.d/99-catfin-usb.rules; sudo rm -r $CODE $CONF_DIR"
 echo "  (the library and the database stay in $DATA)"

@@ -640,10 +640,15 @@ class Server(unittest.TestCase):
     def test_request_threads_close_their_database(self):
         # every request runs on a thread of its own, and Python 3.14 frees a finished thread's connection only at the
         # garbage collector's rare full pass: left open, they used up the process's files and every request was refused
-        made, real = [], sqlite3.connect
+        made, closed, real = [], [], sqlite3.connect
+
+        class Counted(sqlite3.Connection):  # only counted: using one from here while its own thread closes it can crash Python
+            def close(self):
+                super().close()
+                closed.append(1)
 
         def spy(*a, **k):
-            c = real(*a, **k)
+            c = real(*a, factory=Counted, **k)
             made.append(c)
             return c
 
@@ -656,20 +661,10 @@ class Server(unittest.TestCase):
             db.sqlite3.connect = real
         self.assertGreaterEqual(len(made), 5)
 
-        def still_open():
-            n = 0
-            for c in made:
-                try:
-                    c.execute("SELECT 1")
-                except sqlite3.ProgrammingError:
-                    continue  # closed
-                n += 1
-            return n
-
         deadline = time.monotonic() + 5
-        while still_open() and time.monotonic() < deadline:
+        while len(closed) < len(made) and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertEqual(still_open(), 0)
+        self.assertEqual(len(closed), len(made))
 
     def test_not_dev_is_refused(self):
         catfin.CONF["dev"] = False

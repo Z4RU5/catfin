@@ -4,7 +4,7 @@
   catfin_drive.py --config /etc/catfin/config.json [--source <folder>] [--device /dev/disk/by-uuid/...] [--once]
 
 1. Lists the drive's media folder into the database (the remembered list the app shows when the drive is out).
-2. Copies what the owner picked ("Get onto the server", the `wanted` queue) into the library, one file at a time:
+2. Copies what the owner picked ("Get ready", the `wanted` queue) into the library, one file at a time:
    through <name>.part, carrying on from what an earlier run left (less 1 MiB), fsync, size check, the drive's mtime,
    rename. A cancel from the app is noticed between pieces. After each file the server's library is rescanned; the server's
    converter takes it from there.
@@ -93,10 +93,11 @@ def copy_job(data, src, job):
     rel = job["rel_path"]
     dst = os.path.join(data, "library", *rel.split("/"))
     db.run("UPDATE wanted SET status='copying', message=NULL, updated_at=? WHERE rel_path=?", (db.now(), rel))
-    marks, last = [], [0.0]
+    marks, last, began = [], [0.0], []
 
     def on_bytes(done):
         now = time.monotonic()
+        began[:] = began or [now, done]
         if now - last[0] < 1:
             return
         last[0] = now
@@ -120,6 +121,9 @@ def copy_job(data, src, job):
         return True
     db.run("DELETE FROM wanted WHERE rel_path=?", (rel,))  # done: the server's library has it now
     db.set_meta("drive_speed", 0)
+    took = time.monotonic() - began[0] if began else 0
+    if took > 10:  # (a small file says nothing about the drive)
+        db.set_meta("drive_rate", (job["size"] - began[1]) / took)
     library.scan(data)
     return True
 

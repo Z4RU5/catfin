@@ -91,6 +91,12 @@ def main_file(iid):
     return files[0] if files else None
 
 
+def _playable(f):
+    """Whether it can be played now: an episode being prepared again for another soundtrack keeps playing its old copy."""
+    return f["status"] in ("ok", "converted") or (
+        f["status"] in ("needs_convert", "converting") and (f["play_path"] or "").startswith("converted/"))
+
+
 def _file_view(f):
     if not f:
         return None
@@ -113,8 +119,7 @@ def _file_view(f):
     want = convert.pick_for(f)
     tracks = {"audio": langs, "playing": now, "wanted": probe.canon(want.get("lang")) if want else now,
               "pref": convert.track_pref(f["item_id"])}
-    # an episode being prepared again for another soundtrack keeps playing its old copy meanwhile
-    playable = f["status"] in ("ok", "converted") or (f["status"] in ("needs_convert", "converting") and playing_converted)
+    playable = _playable(f)
     return {"id": f["id"], "status": f["status"], "progress": f["progress"], "error": f["error"], "tracks": tracks, "playable": playable,
             "mime": f["mime"], "container": f["container"],
             "vcodec": f["vcodec"], "acodec": "aac" if playing_converted and f["acodec"] not in ("aac", "mp3", "opus", "flac") else f["acodec"],
@@ -153,7 +158,7 @@ def _brief(user, it):
            "episode_title": it["episode_title"], "year": it["year"], "stereo": it["stereo"],
            "duration": st.get("duration") or f.get("duration") or d.get("duration"),
            "position": st.get("position", 0), "watched": bool(st.get("watched")), "updated_at": st.get("updated_at"),
-           "device": st.get("device"), "rating": _rating(user, it["id"]), "status": f.get("status"), "where": where,
+           "device": st.get("device"), "rating": _rating(user, it["id"]), "status": f.get("status"), "playable": bool(f) and _playable(f), "where": where,
            "file_id": f.get("id"), "size": f.get("size") or d.get("size"), "mime": f.get("mime")}
     out.update(info(it))
     if where in ("copying", "queued", "failed"):
@@ -183,7 +188,7 @@ def item_view(user, iid):
         return None
     prev, nxt = neighbours(it)
     out = _brief(user, it)
-    out.update({"file": _file_view(main_file(iid)), "prev": prev, "next": nxt, "drive_connected": drive.connected(),
+    out.update({"file": _file_view(main_file(iid)), "prev": prev, "next": nxt, "drive_connected": drive.connected(), "drive_rate": drive.rate(),
                 "segments": segments.view(iid),  # where the recap and the intro are, for the skip button
                 "next_brief": _brief(user, item(nxt)) if nxt else None})
     if it["kind"] == "episode":
@@ -204,7 +209,7 @@ def show_view(user, sid):
     return {**info(show), "id": sid, "kind": "show", "title": title_of(show), "rating": _rating(user, sid),
             "watched": sum(e["watched"] for e in eps), "total": len(eps),
             "on_server": sum(e["where"] == "server" for e in eps), "drive_connected": drive.connected(),
-            "keep_ready": keep.is_on(sid),
+            "drive_rate": drive.rate(), "keep_ready": keep.is_on(sid), "keep": dict(zip(("ahead", "after"), keep.settings())),
             "seasons": [{"season": s, "episodes": seasons[s]} for s in sorted(seasons)],
             "up_next": up["id"] if up else None}
 

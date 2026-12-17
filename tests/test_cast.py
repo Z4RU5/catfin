@@ -1,0 +1,261 @@
+"""Casting, against a stand-in Chromecast (fake_chromecast.py): standard library only, no TV needed."""
+import http.client
+import json
+import os
+import shutil
+import socket
+import ssl
+import struct
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.join(os.path.dirname(HERE), "server"), HERE]
+
+import castv2  # noqa: E402
+import catfin_cast  # noqa: E402
+import db  # noqa: E402
+from fake_chromecast import FakeChromecast  # noqa: E402
+
+
+class Plain:
+    """A connection without TLS (a certificate would need a key in the repo); the rest of the channel is the real one."""
+
+    def __init__(self, sock):
+        self.sock = sock
+
+    def pending(self):
+        return 0
+
+    def __getattr__(self, name):
+        return getattr(self.sock, name)
+
+
+def wait(fn, seconds=6):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if fn():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class Wire(unittest.TestCase):
+    def test_envelope(self):
+        for text in ("x", "éñ日" * 300):
+            src, dest, ns, m = castv2.decode(castv2.encode("sender-0", "receiver-0", "urn:x", {"type": text})[4:])
+            self.assertEqual((src, dest, ns, m), ("sender-0", "receiver-0", "urn:x", {"type": text}))
+        with self.assertRaises(ValueError):
+            castv2.decode(b"\xff\xff")
+
+    def test_mdns_answer(self):
+        def name(*parts):
+            return b"".join(bytes([len(p)]) + p.encode() for p in parts) + b"\0"
+
+        def rec(owner, kind, body):
+            return owner + struct.pack(">HHIH", kind, 1, 120, len(body)) + body
+        service = name("_googlecast", "_tcp", "local")
+        pointer = b"\xc0\x0c"  # the service name again, pointing at byte 12
+        inst = b"\x07Cast-ab" + pointer
+        txt = b"".join(bytes([len(t)]) + t for t in ("id=ab12".encode(), "md=Chromecast".encode(), "fn=Living Room".encode()))
+        data = struct.pack(">6H", 0, 0x8400, 0, 1, 0, 3) + rec(service, 12, inst) + rec(inst, 33, struct.pack(">3H", 0, 0, 8009) + name("ab12", "local")) + \
+            rec(inst, 16, txt) + rec(name("ab12", "local"), 1, socket.inet_aton("10.0.0.7"))
+        want = {"id": "ab12", "name": "Living Room", "model": "Chromecast", "host": "10.0.0.7", "port": 8009}
+        self.assertEqual(castv2.parse_answer(data, "10.0.0.9"), [want])
+        for cut in range(len(data)):
+            castv2.parse_answer(data[:cut], "10.0.0.9")  # half a packet never raises
+        self.assertEqual(castv2.parse_answer(struct.pack(">6H", 0, 0, 1, 0, 0, 0) + b"\xc0\x0c" + b"\0" * 4, "x"), [])  # a name that is its own end
+
+
+class Casting(unittest.TestCase):
+    SECONDS = 600
+
+    def setUp(self):
+        self.data = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.data, True)
+        for d in ("library", "converted"):
+            os.makedirs(os.path.join(self.data, d))
+        db.open_db(os.path.join(self.data, "catfin.db"))
+        self.addCleanup(db.close)
+        db.run("INSERT INTO items (id, kind, key, title, sort_title, added_at) VALUES ('%s', 'show', 's', 'Harbour Lights', 'h', 0)" % ("a" * 16))
+        for n in (1, 2, 3):
+            self.episode(n, "hevc" if n == 3 else "h264")
+        self.tv = FakeChromecast()
+        self.addCleanup(self.tv.server.close)
+        db.set_meta("cast_devices", json.dumps([{"id": "tv", "name": "Living Room", "model": "Chromecast", "host": "127.0.0.1", "port": self.tv.port}]))
+        for p in (mock.patch.object(ssl.SSLContext, "wrap_socket", lambda ctx, s: Plain(s)), mock.patch.object(catfin_cast.time, "sleep", lambda s, real=time.sleep: real(min(s, 0.1)))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.agent = catfin_cast.Agent(self.data, "me", port=0)
+        self.addCleanup(self.close)
+
+    def close(self):
+        s = self.agent.session
+        if s:
+            s.end()
+            s.join(5)
+
+    def iid(self, n):
+        return "%016x" % n
+
+    def episode(self, n, vcodec):
+        iid, fid = self.iid(n), "%016x" % (100 + n)
+        db.run("INSERT INTO items (id, kind, parent_id, key, title, sort_title, season, episode, episode_title, added_at) VALUES (?, 'episode', ?, ?, 'x', 'x', 1, ?, 'The Pier', 0)",
+               (iid, "a" * 16, "e%d" % n, n))
+        with open(os.path.join(self.data, "converted", fid + ".mp4"), "wb") as f:
+            f.write(b"v" * 5000)
+        vtt = []
+        for i, lang in enumerate(("eng", "fre")):
+            with open(os.path.join(self.data, "converted", "%s.%d.vtt" % (fid, i)), "w", encoding="utf-8") as f:
+                f.write("WEBVTT\n\n00:01.000 --> 00:02.000\néñ日\n")
+            vtt.append({"n": i, "lang": lang, "label": lang})
+        db.run("""INSERT INTO files (id, item_id, rel_path, role, status, play_path, mime, vcodec, acodec, duration, size, probe_json)
+                  VALUES (?,?,?,'video','converted',?,'video/mp4',?,'aac',?,5000,?)""",
+               (fid, iid, "e%d.mkv" % n, "converted/%s.mp4" % fid, vcodec, self.SECONDS, json.dumps({"vtt": vtt, "audio": [{"index": 1, "codec": "aac", "lang": "eng"}], "audio_pick": 1})))
+
+    def ask(self, do, **q):
+        r = self.agent.handle({"do": do, **q})
+        self.assertNotIn("error", r)
+        return r["session"]
+
+    def place(self, n):
+        return db.row("SELECT position, watched, device FROM state WHERE item_id=?", (self.iid(n),)) or {"position": 0, "watched": 0, "device": None}
+
+    def start(self, n=1, **q):
+        self.ask("load", item=self.iid(n), device="tv", **q)
+        self.assertTrue(wait(lambda: self.ask("status")["state"] == "playing"), self.agent.handle({"do": "status"}))
+
+    def test_play_and_the_buttons(self):
+        db.set_meta("pref_subs", "fre")
+        db.run("INSERT INTO state (user, item_id, position, duration, updated_at) VALUES ('me', ?, 200, 600, 1)", (self.iid(1),))
+        self.start()
+        s = self.ask("status")
+        self.assertEqual((s["title"], s["label"], s["subs"], s["duration"], s["volume"]), ("Harbour Lights", "S1 E1 · The Pier", "fre", 600, 0.5))
+        self.assertAlmostEqual(s["position"], 195, delta=2)  # 5 s before the place
+        video = self.tv.media["contentId"]
+        self.assertEqual(self.tv.fetched[video], (206, 100, "*", "video/mp4"))
+        self.assertEqual([v[2:] for u, v in self.tv.fetched.items() if u.endswith(".vtt")], [("*", "text/vtt; charset=utf-8")] * 2)
+        self.assertEqual(self.tv.tracks, [2])
+        self.ask("pause")
+        self.assertTrue(wait(lambda: self.ask("status")["state"] == "paused"))
+        self.assertTrue(wait(lambda: self.place(1)["device"] == "Chromecast" and self.place(1)["position"] >= 195))
+        self.ask("seek", position=400)
+        self.assertTrue(wait(lambda: self.tv.pos == 400))
+        self.assertEqual(self.place(1)["position"], 400)
+        self.ask("subs", lang="en")
+        self.assertTrue(wait(lambda: self.tv.tracks == [1]))
+        self.ask("subs", lang=None)
+        self.assertTrue(wait(lambda: self.tv.tracks == []))
+        self.ask("volume", level=0.2)
+        self.ask("volume", muted=True)
+        self.assertTrue(wait(lambda: self.tv.volume == {"level": 0.2, "muted": True}))
+        self.ask("play")
+        self.assertTrue(wait(lambda: self.tv.state == "PLAYING"))
+        self.ask("stop")
+        self.assertTrue(wait(lambda: self.tv.app is None))  # the TV goes back to its own picture
+        self.assertIsNone(self.agent.handle({"do": "status"})["session"])
+        self.assertIn("error", self.agent.handle({"do": "pause"}))
+        self.agent.session.join(5)
+        with self.assertRaises(OSError):
+            urllib.request.urlopen(video, timeout=2)  # the address is gone with it
+
+    def test_only_this_video_under_its_own_address(self):
+        self.start()
+        url = self.tv.media["contentId"]
+        root = url.rsplit("/", 2)[0]
+        for bad in (root + "/", root + "/x/video", url + "x", url.replace("/video", "/../../catfin.db")):
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(bad, timeout=3)
+            self.assertEqual(e.exception.code, 404)
+            e.exception.close()
+        self.agent.session.files.shown["host"] = "10.1.1.1"  # another device on the network asks
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(url, timeout=3)
+        e.exception.close()
+
+    def test_goes_on_to_the_next_episode(self):
+        self.start(position=0)
+        with self.tv.lock:
+            self.tv._at(599.9, "PLAYING")
+        self.assertTrue(wait(lambda: self.ask("status")["item"] == self.iid(2) and self.ask("status")["state"] == "playing"))
+        self.assertEqual(self.place(1)["watched"], 1)
+        self.assertEqual(self.tv.apps_started, 1)
+        # the third is in a format this Chromecast can't play: it ends there, and says so
+        with self.tv.lock:
+            self.tv._at(599.9, "PLAYING")
+        self.assertTrue(wait(lambda: not self.agent.handle({"do": "status"})["session"]))
+        self.assertIn("hevc", self.agent.handle({"do": "status"})["ended"]["why"])
+        self.assertEqual(self.place(2)["watched"], 1)
+
+    def test_a_dropped_connection_is_picked_up_again(self):
+        self.start()
+        self.tv.drop()
+        self.assertTrue(wait(lambda: self.tv.conns and self.agent.session.transport), "not back")
+        self.ask("seek", position=300)
+        self.assertTrue(wait(lambda: self.tv.pos == 300))
+        self.assertEqual((self.tv.heard.count("LOAD"), self.tv.heard.count("LAUNCH")), (1, 1))
+
+    def test_a_new_copy_of_the_file_is_loaded_where_it_was(self):
+        with mock.patch.object(catfin_cast, "ASK_EVERY", 0.1):
+            self.start(position=100)
+            old = self.tv.media["contentId"]
+            p = self.agent.session.v["path"]
+            with open(p, "wb") as f:
+                f.write(b"w" * 6000)
+            self.assertTrue(wait(lambda: self.tv.media["contentId"] != old and self.ask("status")["state"] == "playing"))
+            self.assertAlmostEqual(self.tv.position(), 100, delta=3)
+            self.assertEqual(self.tv.heard.count("LOAD"), 2)
+
+    def test_a_stop_that_got_lost_is_sent_again(self):
+        self.start()
+        self.tv.deaf = 1
+        self.ask("stop")
+        self.assertTrue(wait(lambda: self.tv.app is None))
+        self.agent.session.join(5)
+        self.start(position=20)  # and a lost connection at that moment changes nothing either
+        self.tv.drop()
+        self.ask("stop")
+        self.assertTrue(wait(lambda: self.tv.app is None))
+
+    def test_kept_connections_end_with_the_session(self):
+        self.start()
+        at = urllib.parse.urlsplit(self.tv.media["contentId"])
+        kept = http.client.HTTPConnection(at.hostname, at.port, timeout=5)
+        self.addCleanup(kept.close)
+        kept.request("GET", at.path, headers={"Range": "bytes=0-9"})
+        self.assertEqual(kept.getresponse().read(), b"v" * 10)
+        self.ask("stop")
+        self.agent.session.join(8)
+        self.assertEqual(kept.sock.recv(1), b"")  # hung up, so the next video is asked for on a new one
+
+    def test_something_else_on_the_tv(self):
+        self.start(position=50)
+        self.tv.other_app()
+        self.assertTrue(wait(lambda: not self.agent.handle({"do": "status"})["session"]))
+        self.assertIn("Something else", self.agent.handle({"do": "status"})["ended"]["why"])
+        self.agent.session.join(5)
+        self.assertNotIn("STOP", self.tv.heard)  # what runs there now isn't ours to stop
+        self.assertGreaterEqual(self.place(1)["position"], 50)
+
+    def test_refusals(self):
+        self.assertIn("hevc", self.agent.handle({"do": "load", "item": self.iid(3), "device": "tv"})["error"])
+        self.assertIn("no such", self.agent.handle({"do": "load", "item": "f" * 16, "device": "tv"})["error"])
+        self.assertIn("error", self.agent.handle({"do": "load", "item": self.iid(1), "device": "gone"}))
+        self.assertIn("error", self.agent.handle({"do": "fly"}))
+        self.assertIsNone(self.agent.session)
+        self.tv.server.close()
+        self.tv.drop()
+        db.set_meta("cast_devices", json.dumps([{"id": "tv", "name": "Living Room", "model": "", "host": "127.0.0.1", "port": 9}]))
+        self.ask("load", item=self.iid(1), device="tv")
+        self.assertTrue(wait(lambda: not self.agent.handle({"do": "status"})["session"], 15))
+        self.assertIn("doesn’t answer", self.agent.handle({"do": "status"})["ended"]["why"])
+
+
+if __name__ == "__main__":
+    unittest.main()

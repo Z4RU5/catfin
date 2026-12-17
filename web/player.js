@@ -5,6 +5,8 @@
 // Resumes by itself 5 s before where you were, saves the place every 5 s and at once on pause, seek and leaving,
 // marks watched at 90 % (the server decides) and at the end, and counts down 10 s to the next episode when the credits start (or at the end). When another
 // device has moved on meanwhile (this page was left open in the background), it carries on from there.
+// The video comes in pieces into a large buffer of the player's own where the browser can do that (stream.js).
+// On a TV (cast.js): `video` is then a stand-in that steers the Chromecast, and the server saves the place.
 'use strict';
 
 window.Player = (() => {
@@ -14,6 +16,7 @@ window.Player = (() => {
   const I = (n) => window.icon(n);
 
   let root = null, video = null, item = null, local = null;
+  let el = null, casting = false;  // the page's own <video>; is `video` the Chromecast instead
   let saveTimer = null, hideTimer = null, countdown = null;
   let ready = false, lastSaved = -1, dragging = false;
   let fullByUs = false;  // full screen asked for only to turn the screen (see turn()); leaving it leaves the player
@@ -35,11 +38,12 @@ window.Player = (() => {
   }
 
   function build(view) {
-    view.innerHTML = '<div class="player"><video playsinline preload="auto"></video>' +
+    view.innerHTML = '<div class="player"><video playsinline preload="auto"></video><div class="castview" hidden><img alt=""><p></p></div>' +
       '<div class="ripple left"><div>' + I('replay') + '<span></span></div></div><div class="ripple right"><div>' + I('forward') + '<span></span></div></div>' +
       '<div class="spinner" hidden></div>' +
       '<div class="ui"><div class="shade"></div>' +
-      '<div class="head"><button class="pbtn" data-act="back" aria-label="Back">' + I('back') + '</button><div class="title"><b></b><span></span></div></div>' +
+      '<div class="head"><button class="pbtn" data-act="back" aria-label="Back">' + I('back') + '</button><div class="title"><b></b><span></span></div>' +
+      '<button class="pbtn" data-act="cast" aria-label="Play on a TV" hidden>' + I('cast') + '</button></div>' +
       '<div class="mid"><button class="pbtn" data-act="b10" aria-label="10 seconds back">' + I('replay10') + '</button>' +
       '<button class="pbtn play" data-act="play" aria-label="Play">' + I('play') + '</button>' +
       '<button class="pbtn" data-act="f10" aria-label="10 seconds forward">' + I('forward10') + '</button></div>' +
@@ -51,11 +55,16 @@ window.Player = (() => {
       '<button class="pbtn" data-act="cc" aria-label="Audio and subtitles" hidden>' + I('cc') + '</button>' +
       '<button class="pbtn" data-act="next" aria-label="Next episode" hidden>' + I('next') + '</button>' +
       '<button class="pbtn" data-act="fs" aria-label="' + (matchMedia('(pointer: coarse)').matches ? 'Turn the screen' : 'Full screen') + '">' +
-      I('full') + '</button></div></div></div>' +
+      I('full') + '</button></div>' +
+      '<div class="vol"><button class="pbtn" data-act="mute" aria-label="Sound on the TV">' + I('volume') + '</button><input type="range" min="0" max="100" aria-label="Volume on the TV"></div></div></div>' +
       '<button class="skipseg" data-act="skipseg" hidden></button>' +
       '<div class="notice" hidden></div></div>';
     root = view.querySelector('.player');
-    video = root.querySelector('video');
+    video = el = root.querySelector('video');
+    casting = false;
+    window.Cast.refresh().then(() => { if (root) root.querySelector('[data-act=cast]').hidden = !window.Cast.available(); });
+    const vol = root.querySelector('.vol input');
+    vol.addEventListener('input', () => window.Cast.setVolume(vol.value / 100));
     if (!matchMedia('(pointer: coarse)').matches) root.querySelector('[data-act=mute]').hidden = false;
     root.addEventListener('click', onButton);
     root.addEventListener('pointerup', onSurface);
@@ -89,11 +98,11 @@ window.Player = (() => {
     document.body.classList.add('playing');
     const fresh = !root || !view.contains(root);
     if (fresh) build(view);
-    if (fresh && touch && !landscapeNow()) turn('landscape');  // at once, while the tap that opened it still counts
+    if (fresh && touch && !landscapeNow() && !window.Cast.ready()) turn('landscape');  // at once, while the tap that opened it still counts
     await load(id);
   }
 
-  async function load(id) {
+  async function load(id, here = false) {  // `here`: on this device, whatever a TV is doing
     stallEnd('closed');
     clearCountdown();
     if (item && ready) await save(true);
@@ -101,7 +110,8 @@ window.Player = (() => {
     lastSaved = -1;
     local = window.Offline.ready(id);  // downloaded to this device: played from here, online or not
     try {
-      item = await Catfin.get('/api/item/' + id);  // fresh from the server: another device may have moved on
+      [item] = await Promise.all([Catfin.get('/api/item/' + id),  // fresh from the server: another device may have moved on
+        window.Cast.refresh()]);  // and is a TV on? then it plays there
       base = item.updated_at || 0;
     } catch (e) {
       if (!(e instanceof Catfin.NoNetwork) || !local) throw e;
@@ -123,23 +133,25 @@ window.Player = (() => {
     const notice = root.querySelector('.notice');
     notice.hidden = true;
     stopWaiting();
+    if (!here && window.Cast.ready() && item.where === 'server' && item.file && item.file.playable) return toTv();
+    leaveTv();
     const f0 = local ? { id: local.fid, status: 'ok', mime: local.mime, vcodec: local.vcodec, acodec: local.acodec } : item.file;
     // (an episode being prepared again for another soundtrack still plays its old copy: "playable")
     const f = f0 && f0.playable && f0.status !== 'ok' && f0.status !== 'converted' ? Object.assign({}, f0, { status: 'converted' }) : f0;
     let why = null, offer = null;
     if (!local && item.where !== 'server') {
       const busy = item.where === 'queued' || item.where === 'copying';
-      why = busy ? 'This is on its way from the drive to ' + Catfin.esc(Catfin.host()) + '. It plays once it’s there.'
-        : item.where === 'gone' ? 'This isn’t on ' + Catfin.esc(Catfin.host()) + ' or on the drive any more.'
-        : 'This is on the drive, not on ' + Catfin.esc(Catfin.host()) + ' yet.' + (item.drive_connected ? '' : ' The drive isn’t plugged in: it comes over at the next plug-in.');
-      if (item.where === 'drive' || item.where === 'failed') offer = '<button class="btn main" data-act="get">' + I('server') + 'Get onto ' + Catfin.esc(Catfin.host()) + '</button>';
+      const wait = Catfin.waitFor(item);
+      why = busy ? 'Getting ready. It plays here in a moment.' : item.where === 'gone' ? 'This isn’t in the collection any more.'
+        : 'This isn’t ready to watch yet. ' + (item.drive_connected ? 'It takes ' + (wait || 'a few minutes') + '.' : 'It starts once the drive is plugged in.');
+      if (item.where === 'drive' || item.where === 'failed') offer = '<button class="btn main" data-act="get">' + I('ready') + 'Get it ready</button>';
     } else if (!f) {
       why = 'There is no file for this.';
     } else if (f.status === 'failed') {
       why = 'This file is broken. ' + (f.error || '');
     } else if (f.status !== 'ok' && f.status !== 'converted') {
       why = f.status === 'unsupported' ? 'This video (' + f.vcodec + ') would need re-encoding, which Catfin can’t do yet.'
-        : 'Catfin is getting this ready for the browser' + (f.progress ? ': ' + Math.round(f.progress * 100) + '%' : '') + '. It takes a minute or two.';
+        : 'Almost ready' + (f.progress ? ': ' + Math.round(f.progress * 100) + '%' : '') + '. It takes a minute or two.';
       offer = '<button class="btn" data-act="try">Try anyway</button>';
     } else if (!canPlay(f)) {
       why = 'This device may not play ' + f.vcodec + (f.acodec ? ' with ' + f.acodec + ' sound' : '') + '.';
@@ -149,6 +161,7 @@ window.Player = (() => {
       notice.innerHTML = '<p>' + Catfin.esc(why) + '</p>' + (offer || '');
       notice.hidden = false;
       root.querySelector('.mid').hidden = true;
+      window.Stream.detach();
       video.removeAttribute('src');
       video.load();
       show(true);
@@ -173,13 +186,38 @@ window.Player = (() => {
     const soundtracks = !local && item.file && item.file.tracks ? item.file.tracks.audio.length : 0;
     root.querySelector('[data-act=cc]').hidden = !subs.length && soundtracks < 2;
     played = false;
-    video.src =local ? '/offline/' + local.fid : '/media/' + item.file.id;
+    plain = false;
+    source();
     // the server is preparing this episode with the show's other soundtrack: play the old copy, switch when it's ready
     const tr = !local && item.file && item.file.tracks;
     if (tr && tr.wanted && tr.playing && !sameLang(tr.wanted, tr.playing)) waitForAudio(tr.wanted);
-    video.play().catch(() => show(true));  // autoplay refused: the big play button is there
     clearInterval(saveTimer);
     saveTimer = setInterval(() => { if (!video.paused && ready) save(); }, SAVE_EVERY);
+  }
+
+  // Gives the video its file: a download as it is, else in pieces, else (an older browser, a file that can't be cut)
+  // the plain file from the server.
+  let plain = false;
+  async function source(play = true) {
+    const it = item;
+    if (local) {
+      window.Stream.detach();
+      video.src = '/offline/' + local.fid;
+    } else {
+      video.pause();
+      root.querySelector('.spinner').hidden = false;
+      const url = '/media/' + it.file.id;
+      const got = !plain && await window.Stream.attach(video, url + '/', () => { if (item === it) again(); });
+      if (got === null || item !== it || casting || !root) return;  // moved on meanwhile
+      if (!got) { plain = true; video.src = url + '?v=' + Date.now(); }
+    }
+    if (play) video.play().catch(() => { if (root) show(true); });  // autoplay refused: the big play button is there
+  }
+  function again() {  // the same video from the same place: its file has changed, or it goes on as a plain file
+    if (ready) swapAt = video.currentTime;
+    stallEnd('closed');
+    played = false;
+    source(ready ? !video.paused : true);
   }
 
   function onMeta() {
@@ -201,7 +239,7 @@ window.Player = (() => {
   // ---------- the surface: taps and double taps
   let taps = 0, tapSide = 0, tapTimer = null, lastTap = 0;
   function onSurface(e) {
-    if (e.target.closest('button, .seek, .notice, .card-next, .menu')) return;
+    if (e.target.closest('button, .seek, .vol, .notice, .card-next, .menu')) return;
     if (e.pointerType === 'mouse') {  // a mouse: click plays or pauses (or closes an open panel), the controls follow the mouse
       if (e.button === 0 && !closeMenu() && video.getAttribute('src')) toggle();
       return;
@@ -253,7 +291,7 @@ window.Player = (() => {
     if (!stay) hideTimer = setTimeout(hideUi, root.querySelector('.menu:not(.out)') ? 6000 : 3500);
   }
   function hideUi() {
-    if (!root || dragging || !root.querySelector('.notice').hidden || root.querySelector('.card-next:not(.credits)')) return;
+    if (!root || casting || dragging || !root.querySelector('.notice').hidden || root.querySelector('.card-next:not(.credits)')) return;
     closeMenu();
     root.classList.add('hide');
   }
@@ -282,7 +320,7 @@ window.Player = (() => {
       end = Math.max(end, b.end(i));
       if (b.start(i) <= t && t <= b.end(i)) ahead = b.end(i) - t;  // the stretch it is playing in
     }
-    stall = { from: performance.now(), body: { t: Date.now() / 1000, item: item.id, device: me(), source: local ? 'download' : 'server',
+    stall = { from: performance.now(), body: { t: Date.now() / 1000, item: item.id, device: me(), source: local ? 'download' : window.Stream.active() ? 'pieces' : 'server',
       position: t, ahead, buffered_end: end, ranges: b.length, ready_state: video.readyState, network_state: video.networkState,
       after_seek: video.seeking || performance.now() - seekAt < 2000, startup: !played, visible: document.visibilityState === 'visible',
       net: c ? { type: c.effectiveType || null, downlink: c.downlink, rtt: c.rtt } : null } };
@@ -405,6 +443,7 @@ window.Player = (() => {
   function setCc(lang) {
     [...video.textTracks].forEach((t) => { t.mode = lang !== null && t.language === lang ? 'showing' : 'disabled'; });
     const code = lang === null ? 'off' : norm(lang);
+    if (casting) window.Cast.send('subs', { lang: lang === null ? null : code }).catch((e) => Catfin.toast(Catfin.esc(e.message)));
     try { localStorage.setItem('catfin.cc', code); } catch (_) { /* no storage */ }
     if (item && item.file && item.file.tracks) item.file.tracks.pref = Object.assign({}, item.file.tracks.pref, { subs: code });
     if (item && !local) Catfin.post('/api/tracks', { item: item.id, subs: code }).catch(() => {});
@@ -437,12 +476,8 @@ window.Player = (() => {
       if (f && f.tracks && f.tracks.playing === waitFor && ['ok', 'converted'].includes(f.status)) {
         stopWaiting();
         item.file = f;
-        swapAt = video.currentTime;
-        stallEnd('closed');
-        played = false;
-        const playing = !video.paused;
-        video.src = '/media/' + f.id + '?v=' + Date.now();  // the new copy, from where you are
-        if (playing) video.play().catch(() => show(true));
+        if (casting) return Catfin.toast(langName(f.tracks.playing) + ' sound in a moment', 3000);  // the server switches the TV over
+        again();  // the new copy, from where you are
         Catfin.toast(langName(f.tracks.playing) + ' sound', 2000);
       }
     }, 5000);
@@ -538,6 +573,105 @@ window.Player = (() => {
       next_brief: nx ? { season: nx.season, episode: nx.episode, episode_title: nx.episode_title, art: {} } : null };
   }
 
+  // ---------- on a TV
+  // The video moves over to the Chromecast, or it is there already and this page takes up the remote control. `ready`
+  // stays false: the server saves the place.
+  let castPainted = '', moving = false;
+  async function toTv() {
+    el.pause();
+    el.querySelectorAll('track').forEach((t) => t.remove());  // (its last line would stay on the screen)
+    window.Stream.detach();
+    el.removeAttribute('src');
+    el.load();
+    clearInterval(saveTimer);
+    ready = false;
+    local = null;
+    casting = true;
+    castPainted = '';
+    video = window.Cast.video(item);
+    fullByUs = false;
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (_) { /* never locked */ }
+    root.classList.add('casting');
+    const art = (item.show && item.show.art) || item.art || {};
+    const pic = Catfin.stillOf(item) || art.backdrop || art.poster;
+    const img = root.querySelector('.castview img');
+    img.hidden = !pic;
+    if (pic) img.src = pic;
+    root.querySelector('.castview').hidden = false;
+    root.querySelector('.notice').hidden = true;
+    root.querySelector('.mid').hidden = false;
+    root.querySelector('[data-act=cast]').hidden = false;
+    root.querySelector('[data-act=cc]').hidden = !video.textTracks.length && item.file.tracks.audio.length < 2;
+    show(true);
+    if ((window.Cast.session() || {}).item !== item.id) {
+      root.querySelector('.spinner').hidden = false;
+      moving = true;
+      try { await window.Cast.load(item.id); } catch (e) { tvStopped(e.message); } finally { moving = false; }
+    }
+    paintTv();
+  }
+  function leaveTv() {
+    if (!casting) return;
+    casting = false;
+    video = el;
+    root.classList.remove('casting');
+    root.querySelector('.castview').hidden = true;
+    root.querySelector('.spinner').hidden = true;
+  }
+  function tvStopped(why) {
+    hideCard();
+    leaveTv();
+    root.querySelector('.skipseg').hidden = true;
+    root.querySelector('.mid').hidden = true;
+    const n = root.querySelector('.notice');
+    n.innerHTML = '<p>' + Catfin.esc(why || 'It has stopped on the TV.') + '</p><button class="btn main" data-act="here">' + I('play') + 'Play here</button>' +
+      (window.Cast.ready() ? '<button class="btn" data-act="again">' + I('cast') + 'Play on the TV</button>' : '');
+    n.hidden = false;
+    show(true);
+  }
+  function paintTv() {
+    const t = window.Cast.session();
+    if (!root || !casting || !t) return;
+    const busy = t.state === 'loading' || t.state === 'buffering';
+    const want = [busy, video.paused, t.muted, t.subs].join();
+    if (want !== castPainted) {  // (only what changed: a button redrawn under a finger loses the tap)
+      castPainted = want;
+      paintPlay();
+      root.querySelector('.spinner').hidden = !busy;
+      root.querySelector('.castview p').textContent = (t.state === 'loading' ? 'Starting on ' : 'Playing on ') + t.device.name;
+      root.querySelector('.vol [data-act=mute]').innerHTML = I(t.muted ? 'mute' : 'volume');
+      video.textTracks.forEach((x) => { x.mode = t.subs && sameLang(x.language, t.subs) ? 'showing' : 'disabled'; });
+      paintCc();
+    }
+    const v = root.querySelector('.vol input');
+    if (t.volume !== null && document.activeElement !== v) v.value = Math.round(t.volume * 100);
+    paintTime();
+  }
+  window.Cast.onChange((t, ended) => {
+    if (!root || !casting || moving) return;
+    if (ended) return tvStopped(ended.why);
+    if (t.item !== item.id) {  // the TV went on to the next episode
+      history.replaceState(null, '', '#/play/' + t.item);
+      moving = true;
+      return load(t.item).catch(() => {}).finally(() => { moving = false; });
+    }
+    paintTv();
+  });
+  async function castButton() {
+    if (!casting) {
+      const at = ready ? video.currentTime : undefined;
+      if (ready) { video.pause(); await save(true); }
+      if (await window.Cast.choose(item.id, at) && root) await load(item.id);
+      return;
+    }
+    const what = await window.Cast.leave();
+    if (!what) return;
+    moving = true;  // (its "stopped" is no news here)
+    try { await window.Cast.send('stop'); } catch (_) { /* it had stopped already */ } finally { moving = false; }
+    if (what === 'here') { window.Cast.disconnect(); await load(item.id, true); } else back();
+  }
+
   // ---------- the end, and the next episode
   function onEnded() {
     if (!item) return;
@@ -592,6 +726,11 @@ window.Player = (() => {
   function onError() {
     stallEnd('error');
     if (!item || !video.getAttribute('src')) return;
+    if (window.Stream.active()) {  // not this way on this device: the plain file, from the same place
+      plain = true;
+      window.Stream.detach();
+      return again();
+    }
     const f = item.file || local || {};
     const n = root.querySelector('.notice');
     n.innerHTML = '<p>This device can’t play this file (' + Catfin.esc(f.vcodec) + ', ' + Catfin.esc(f.acodec || 'no sound') + ').</p>';
@@ -603,7 +742,7 @@ window.Player = (() => {
   async function getOntoServer() {
     try {
       const r = await Catfin.post('/api/get', { item: item.id });
-      Catfin.toast(r.queued ? 'Coming over from the drive (' + Catfin.bytes(r.bytes) + ')' : 'Already on its way', 3000);
+      Catfin.toast(r.queued ? (item.drive_connected ? 'Getting ready' : 'Gets ready once the drive is plugged in') : 'Already on its way', 3000);
       await load(item.id);
     } catch (e) { Catfin.toast(Catfin.esc(e.message || e)); }
   }
@@ -661,6 +800,9 @@ window.Player = (() => {
     else if (a === 'cc') ccMenu();
     else if (a === 'mute') video.muted = !video.muted;
     else if (a === 'try') start();
+    else if (a === 'cast') castButton();
+    else if (a === 'here') { window.Cast.disconnect(); load(item.id, true); }
+    else if (a === 'again') load(item.id);
     else if (a === 'get') getOntoServer();
     else if (a === 'skipseg') return skipSegment();  // straight on with the episode: the controls stay as they were
     if (a !== 'cc' && a !== 'back') wake();
@@ -706,16 +848,18 @@ window.Player = (() => {
     clearTimeout(hideTimer);
     clearCountdown();
     stopWaiting();
-    video.pause();
-    video.removeAttribute('src');
-    video.load();
+    el.pause();
+    window.Stream.detach();
+    el.removeAttribute('src');
+    el.load();
+    casting = false;  // (a TV plays on)
     fullByUs = false;  // (leaving full screen here is not a back press)
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (_) { /* never locked */ }
     ready = false;
     item = null;
     root = null;
-    video = null;
+    video = el = null;
     document.title = 'Catfin';
   }
 

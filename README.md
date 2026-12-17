@@ -20,14 +20,25 @@ that installs to a phone's home screen from Chrome; nothing comes from an app st
   next episode, with Watch credits to stay. Where they are comes from [TheIntroDB](https://theintrodb.org) and from
   the episodes themselves: the opening theme and the closing music sound the same in every episode of a season, so
   their audio fingerprints (Chromaprint, in ffmpeg) find them to the second in your own files (`server/segments.py`).
+- **Plays on a Chromecast, with your phone as the remote.** The cast button at the top of the app lists the
+  Chromecasts at home; connect one, and whatever you open plays there (or use the same button in the player, in the
+  middle of something). From then on the same player steers the TV: pause, seek, skip intro, subtitles, soundtrack, next episode and
+  the TV's volume. The server does the casting, so the phone may be locked or away; the place is saved, the next
+  episode follows by itself, and "Carry on here" brings it back to the phone. It works from any browser.
+- **A thin line under each episode's picture** shows how far you are; grey means watched.
 - **Soundtrack and subtitles per show.** Defaults in Settings (for example English, no subtitles); what you pick in
   the player is kept for the whole show, falling back to the defaults on an episode that lacks that language.
+- **A big buffer, so weak Wi-Fi doesn't stop the video.** The server cuts the video into short pieces on the fly
+  (`server/fmp4.py`: the same picture and sound, nothing converted, no second copy) and the player keeps up to four
+  minutes of them ready in memory (`web/stream.js`, Media Source Extensions). Nothing is stored on the device; a
+  browser that can't do it gets the plain file.
 - **Converted once, never live.** What a browser can't play (MKV, E-AC-3 / AC-3 / DTS sound) becomes an MP4 with AAC
   sound in one ffmpeg pass, the video copied as it is; text subtitles become WebVTT.
 - **The drive is the shelf.** A USB drive holds the whole collection. When it is plugged into the server, Catfin
-  mounts it read-only, lists it and remembers the list, so you can browse it even when it is unplugged. "Get" copies a
-  show, a season, an episode or a film onto the server (resumable if the plug is pulled); "Remove" takes the
-  server's copy away again. The drive is never written to.
+  mounts it read-only, lists it and remembers the list, so you can browse it even when it is unplugged. What you pick is
+  either ready to watch or not yet: "Get ready" copies a film, an episode or a season onto the server (resumable if the
+  plug is pulled) and says how long it takes; "Free up space" takes that copy away again. "Always have the next 3
+  episodes ready" does it by itself for a series. The drive is never written to.
 - **Downloads to the phone**, to watch offline; the place you reach offline is sent back when you are online again.
 - **Posters, stills, descriptions and ratings** (IMDb, Rotten Tomatoes) from open sources that need no account or API
   key: TVmaze, IMDb's public rating files and title lookup, Wikidata and Wikipedia (and TheIntroDB for the skip
@@ -38,6 +49,11 @@ that installs to a phone's home screen from Chrome; nothing comes from an app st
 
 - **Server:** one Python program using only the standard library (`server/catfin.py`), SQLite for the library and your
   state, ffmpeg and ffprobe for probing, converting and frames. It listens on `127.0.0.1` only.
+- **Casting:** a Chromecast isn't on Tailscale, so a separate service (`server/catfin_cast.py`, `catfin-cast.service`)
+  is the one part that touches the home network. It finds the Chromecasts (mDNS), steers them in their own protocol
+  (`server/castv2.py`) and, only while something is cast, serves that one video on port 8197: to that Chromecast's
+  address alone, under a long random path that is new for every video. The web service talks to it through a Unix
+  socket. `setup.sh` limits it to the server's own home network.
 - **Who may connect:** `tailscale serve` is the one way in. Every request must carry `Tailscale-User-Login` equal to
   the owner's login, **and** the connecting socket must belong to root (tailscaled), checked in `/proc/net/tcp`, so a
   program on the server cannot fake the header. Anything else gets 403. Writes also need a same-origin request with a
@@ -84,7 +100,7 @@ next to it (it is in `.gitignore`), then `powershell -File deploy.ps1` (add `-Ow
  "usb_mount": "/mnt/catfin-usb", "usb_source": "media", "server_name": "homebox"}
 ```
 
-`server_name` is what the app calls the server ("Get onto homebox"). A wrong poster or match is fixed in
+`server_name` is what the app calls the server ("Plug the drive into homebox"). A wrong poster or match is fixed in
 `/srv/data/catfin/meta/overrides.json`: `{"<item id>": {"tvmaze": 123}}` or `{"<item id>": {"imdb": "tt0000000"}}`.
 
 ## Trying it on a PC
@@ -94,7 +110,8 @@ python server/catfin.py --dev --data <a folder with a library/ folder inside>
 ```
 
 `--dev` turns the owner check off and works only on Windows, so it can never be switched on on the server. Then open
-`http://localhost:8098`. Tests: `python -m unittest discover -s tests` (no ffmpeg needed).
+`http://localhost:8098`. Tests: `python -m unittest discover -s tests` (no ffmpeg, no Chromecast needed:
+`tests/fake_chromecast.py` stands in for one).
 
 ## Limits
 
@@ -102,6 +119,8 @@ python server/catfin.py --dev --data <a folder with a library/ folder inside>
 - A browser plays one soundtrack per file, so choosing another soundtrack prepares the episode again (a couple of
   minutes); subtitles switch at once.
 - Video that browsers can't decode at all (MPEG-4 Part 2, VC-1 and the like) is not re-encoded.
+- Casting: the Chromecast must be on the server's home network. Older ones (before Ultra and Google TV) play H.264
+  only, so HEVC, AV1 and 10-bit video is refused there with a message.
 - Only text subtitles are converted; picture subtitles (PGS, VobSub) are skipped.
 
 ## Data sources

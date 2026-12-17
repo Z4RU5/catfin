@@ -1,0 +1,46 @@
+[Unit]
+Description=Catfin's cast agent: plays on a Chromecast on the home network (the web service asks it over a Unix socket)
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/srv/data
+
+[Service]
+User=catfin
+Group=catfin
+ExecStart=/usr/bin/python3 /opt/catfin/server/catfin_cast.py --config /etc/catfin/config.json
+Restart=always
+RestartSec=3
+# its control socket: /run/catfin-cast/control.sock, for Catfin's own user only
+RuntimeDirectory=catfin-cast
+RuntimeDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/catfin
+ReadWritePaths=/srv/data/catfin
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+# the home network (setup.sh adds it in catfin-cast.service.d/lan.conf) and the multicast address devices are found with;
+# not the internet, not the tailnet. It accepts connections only while something is cast, from that one device.
+IPAddressDeny=any
+IPAddressAllow=224.0.0.251
+SystemCallArchitectures=native
+UMask=0027
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

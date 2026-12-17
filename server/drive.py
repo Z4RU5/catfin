@@ -194,6 +194,11 @@ def connected():
     return bool(beat) and db.now() - float(beat) < HEARTBEAT_OK
 
 
+def rate():
+    """Bytes a second the last copies from the drive managed, for "ready in about 5 min" (a USB disk's usual, until known)."""
+    return float(db.get_meta("drive_rate") or 0) or 20e6
+
+
 def status():
     queue = db.rows("""SELECT w.rel_path, w.item_id, w.size, w.status, w.bytes_done, w.message, i.title
                        FROM wanted w LEFT JOIN items i ON i.id=w.item_id

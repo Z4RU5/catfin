@@ -1,16 +1,16 @@
 // Catfin's app: one page, hash routes (#/, #/show/<id>, #/film/<id>, #/play/<id>, #/drive, #/downloads, #/about).
-// Three places a video can be: on the drive (the shelf, remembered while it is unplugged), on the server (picked with
-// "Get", streams anywhere) and on this phone (downloaded, plays without the network). Pictures and ratings come from
+// Three places a video can be: on the drive (the shelf, remembered while it is unplugged), on the server ("ready",
+// after "Get ready": it streams anywhere) and on this phone (downloaded, plays without the network). The person only
+// sees ready or not, and downloaded or not. Pictures and ratings come from
 // the server (catfin_meta.py fetched them); a frame from where you stopped comes from /thumb.
 'use strict';
 
 const view = document.getElementById('view');
 const $ = (sel, root = document) => root.querySelector(sel);
 let driveOn = false;  // is the drive plugged into the server (from the last answer that said)
-// what the app calls the server ("Get onto <name>"): server_name in its config, remembered for the next start
+// what the app calls the server: server_name in its config, remembered for the next start
 let HOST = 'the server';
 try { HOST = localStorage.getItem('catfin.host') || HOST; } catch (_) { /* no storage */ }
-const Host = () => HOST.charAt(0).toUpperCase() + HOST.slice(1);
 
 // ---------- helpers
 function esc(s) {
@@ -103,6 +103,36 @@ function ask({ title, text, ok = 'OK', cancel = 'Cancel', danger = false }) {
   });
 }
 
+// The same box with something else in it: build(box, close) fills it. Resolves what close() was given, null when left.
+function sheet(title, build, sub = '') {
+  return new Promise((resolve) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'sheet-wrap';
+    wrap.innerHTML = '<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-t"><h3 id="sheet-t">' + esc(title) + '</h3>' +
+      (sub ? '<p>' + esc(sub) + '</p>' : '') + '<div class="sheet-box"></div></div>';
+    const close = (v) => {
+      document.removeEventListener('keydown', key, true);
+      wrap.classList.add('out');
+      setTimeout(() => wrap.remove(), 180);
+      resolve(v);
+    };
+    const key = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(null); } };
+    document.addEventListener('keydown', key, true);
+    wrap.addEventListener('click', (e) => { e.stopPropagation(); if (e.target === wrap) close(null); });
+    document.body.appendChild(wrap);
+    build(wrap.querySelector('.sheet-box'), close);
+  });
+}
+// A list of things to do, each with a line that explains it: rows of { icon, t, s, go }
+async function menu(title, rows, sub) {
+  const go = await sheet(title, (box, close) => {
+    box.innerHTML = '<ul class="choices">' + rows.map((r, i) => '<li><button data-i="' + i + '"><span>' + I(r.icon) + '</span><span>' + esc(r.t) +
+      (r.s ? '<small>' + esc(r.s) + '</small>' : '') + '</span></button></li>').join('') + '</ul>';
+    box.querySelectorAll('[data-i]').forEach((b) => b.addEventListener('click', () => close(rows[b.dataset.i].go)));
+  }, sub);
+  if (go) go();
+}
+
 // ---------- pictures
 const img = (src, alt = '') => src ? '<img src="' + esc(src) + '" alt="' + esc(alt) + '" loading="lazy" decoding="async">' : '';
 function stillOf(e) {
@@ -119,6 +149,12 @@ document.addEventListener('load', (e) => { if (e.target.tagName === 'IMG') e.tar
 
 // ---------- small pieces
 function bar(p) { return p > 0 ? '<div class="bar"><i data-w="' + p + '"></i></div>' : ''; }
+// under a preview: how far it was watched. Watched to the end is a quiet full line, unless it is being watched again.
+function seen(e) {
+  const p = pct(e), again = e.watched && e.position > 30 && p < 90;
+  if (e.watched && !again) return '<div class="bar seen done"><i data-w="100"></i></div>';
+  return '<div class="bar seen' + (p > 0 ? '' : ' none') + '"><i data-w="' + p + '"></i></div>';
+}
 function paint(root) {
   root.querySelectorAll('.bar > i[data-w]').forEach((i) => { i.style.width = i.dataset.w + '%'; });
   root.querySelectorAll('.hero .pic img').forEach((i) => { if (i.complete) i.classList.add('in'); });
@@ -151,32 +187,68 @@ async function toPhone(id) {
   return 'later';
 }
 function onPhone(id) { return window.Offline.ready(id); }
-function playable(x) { return x.where === 'server' || onPhone(x.id); }
-// what can be done with an episode or film: small labelled buttons (an icon alone didn't say what it did)
-function acts(e, opts = {}) {
-  let h = '';
-  const pill = (attr, ic, word, cls = '') => '<button class="pill ' + cls + '" ' + attr + '>' + I(ic) + '<span>' + word + '</span></button>';
-  if (e.where === 'drive') h += opts.noGet ? '' : pill('data-get="' + e.id + '"', 'server', 'Get');
-  else if (e.where === 'queued') h += pill('data-cancel="' + e.id + '"', 'x', driveOn ? 'Queued' : 'Waiting for drive', 'busy');
-  else if (e.where === 'copying') {
-    const p = e.copy && e.copy.size ? Math.floor((100 * e.copy.done) / e.copy.size) : 0;
-    h += pill('data-cancel="' + e.id + '"', 'x', 'Copying ' + p + '%', 'busy');
-  } else if (e.where === 'failed') h += pill('data-get="' + e.id + '" title="' + esc(e.copy && e.copy.message) + '"', 'server', 'Copy failed · retry', 'red');
-  else if (e.where === 'gone') h += '<span class="state red">Gone</span>';
+function playable(x) { return (x.where === 'server' && x.playable) || !!onPhone(x.id); }
+
+// ---------- ready or not: the one idea the buttons use
+// What is in the collection is either ready to watch or not yet. "Get ready" makes it so (a copy from the drive, then
+// the last steps), "Download" puts it on this device too, "Free up space" takes the ready copy away again.
+const PREPARING = ['new', 'needs_convert', 'converting'];
+const THIS = { Phone: 'phone', 'VR headset': 'headset' }[device()] || 'computer';
+let driveRate = 0;                 // bytes a second the last copies from the drive managed (from the last answer)
+const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+function waitFor(size) {           // how long getting this ready takes, "about 5 min"
+  if (!size || !driveRate) return '';
+  const m = Math.ceil(size / driveRate / 60) + 1;
+  return 'about ' + (m < 60 ? m + ' min' : m < 90 ? 'an hour' : Math.round(m / 60) + ' hours');
+}
+function preparing(e) {            // on its way to being ready: { word, p }, else null
+  if (e.where === 'queued') return { word: driveOn ? 'Next in line' : 'Waiting for the drive', p: 0 };
+  if (e.where === 'copying') { const p = e.copy && e.copy.size ? Math.floor((100 * e.copy.done) / e.copy.size) : 0; return { word: 'Getting ready ' + p + '%', p }; }
+  if (e.where === 'server' && !e.playable && PREPARING.includes(e.status)) return { word: 'Almost ready', p: 100 };
+  return null;
+}
+const notReady = (e) => e.where === 'drive' || e.where === 'failed';
+// a small circle that fills (red, as everywhere progress is shown)
+function ring(p) {
+  return '<svg class="i ring" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle class="p" cx="12" cy="12" r="8.5" pathLength="100" stroke-dasharray="' + p + ' 100" transform="rotate(-90 12 12)"/></svg>';
+}
+// the one next step of an episode, as words: get it ready, see how far it is, download it
+function step(e) {
+  const b = (attr, ic, word, cls = '') => '<button class="act' + cls + '" ' + attr + '>' + ic + '<span>' + word + '</span></button>';
+  const coming = preparing(e);
+  if (coming) return b('data-menu="' + e.id + '" data-busy="' + e.id + '"', ring(coming.p), coming.word);
   const d = window.Offline.byItem(e.id);
   const run = d && window.Offline.progress(d.fid);
-  if (d && d.state === 'done') h += pill('data-unphone="' + d.fid + '" title="Tap to delete it from this phone"', 'phone', 'On phone', 'on');
-  else if (d && d.state === 'downloading') h += pill('data-unphone="' + d.fid + '"', 'x', (run && run.total ? Math.floor((100 * run.done) / run.total) + '%' : 'Starting'), 'busy');
-  else if (window.Offline.wanted(e.id)) h += pill('data-unwant="' + e.id + '" title="It downloads to this phone once ' + esc(HOST) + ' has it ready (tap to cancel)"', 'download', 'Phone: waiting', 'busy');
-  else if (canDownload(e) || phoneLater(e)) h += pill('data-phone="' + e.id + '"', 'download', 'Download');
-  if (e.where === 'server' && !opts.noRemove) h += pill('data-remove="' + e.id + '" title="Takes ' + esc(HOST) + '\'s copy away; it stays on the drive"', 'trash', 'Remove');
-  if (!opts.noTick) h += '<button class="iconbtn' + (e.watched ? ' on' : '') + '" data-watch="' + e.id + '" aria-pressed="' + !!e.watched + '" title="Watched" aria-label="Watched">' + I('check') + '</button>';
-  return h;
+  if (d && d.state === 'done') return b('data-menu="' + e.id + '"', I('phone'), 'On this ' + THIS, ' have');
+  if (d && d.state === 'downloading') { const p = run && run.total ? Math.floor((100 * run.done) / run.total) : 0; return b('data-menu="' + e.id + '"', ring(p), 'Downloading ' + p + '%'); }
+  if (e.where === 'gone') return '<span class="state">No longer there</span>';
+  if (e.where === 'failed') return b('data-get="' + e.id + '"', I('ready'), 'Try again');
+  if (e.where === 'drive') return b('data-get="' + e.id + '"', I('ready'), 'Get ready');
+  return canDownload(e) ? b('data-phone="' + e.id + '"', I('download'), 'Download') : '';
 }
-function statusWord(e) {
-  if (e.where !== 'server') return '';
-  return { converting: 'Getting ready', needs_convert: 'Getting ready', unsupported: 'Can’t play yet', failed: 'Broken file', new: 'Checking' }[e.status] || '';
+function tick(e) {
+  return '<button class="iconbtn' + (e.watched ? ' on' : '') + '" data-watch="' + e.id + '" aria-pressed="' + !!e.watched + '" title="Watched" aria-label="Watched">' + I('check') + '</button>';
 }
+function dots(id) { return '<button class="iconbtn" data-menu="' + id + '" aria-label="More">' + I('more') + '</button>'; }
+// everything that can be done with one, each with a line that says what it does
+function menuRows(e) {
+  const size = bytes(e.size), rows = [];
+  const d = window.Offline.byItem(e.id), wanted = window.Offline.wanted(e.id), coming = preparing(e);
+  if (notReady(e)) {
+    rows.push({ icon: 'ready', t: 'Get ready to watch', go: () => getReady(e.id),
+      s: (driveOn ? (waitFor(e.size) ? 'Takes ' + waitFor(e.size) + '.' : 'Takes a few minutes.') : 'Starts once the drive is plugged in.') + ' Then it plays on all your devices.' });
+  }
+  if (e.where === 'queued' || e.where === 'copying') rows.push({ icon: 'x', t: 'Stop getting it ready', s: 'You can start it again any time.', go: () => stopReady(e.id) });
+  if (d && d.state === 'done') rows.push({ icon: 'trash', t: 'Delete the download', s: 'Frees ' + bytes(d.size) + ' on this ' + THIS + '. You can still stream it.', go: () => dropDownload(d.fid) });
+  else if (d && d.state === 'downloading') rows.push({ icon: 'x', t: 'Stop the download', go: () => dropDownload(d.fid) });
+  else if (wanted) rows.push({ icon: 'x', t: 'Don’t download it', s: 'It downloads to this ' + THIS + ' as soon as it’s ready.', go: () => { window.Offline.unwant(e.id); route(); } });
+  else if (canDownload(e)) rows.push({ icon: 'download', t: 'Download to this ' + THIS, s: 'To watch without internet. Takes ' + size + '.', go: () => download([e.id]) });
+  else if (phoneLater(e)) rows.push({ icon: 'download', t: 'Download to this ' + THIS, s: 'To watch without internet. ' + (coming ? 'Starts by itself once it’s ready.' : 'It gets ready first, then downloads by itself.') + (size ? ' Takes ' + size + '.' : ''), go: () => download([e.id]) });
+  rows.push({ icon: 'check', t: e.watched ? 'Mark as not watched' : 'Mark as watched', go: () => act(() => post('/api/watched', { item: e.id, watched: !e.watched })) });
+  if (e.where === 'server') rows.push({ icon: 'trash', t: 'Free up space', s: 'Takes the ready copy away (' + size + '). It stays in your collection, and so does your place. You can get it ready again.', go: () => freeUp(e.id) });
+  return rows;
+}
+function trouble(e) { return e.where === 'server' ? { unsupported: 'Can’t play yet', failed: 'Broken file' }[e.status] || '' : e.where === 'failed' ? 'Couldn’t copy it' : ''; }
 function errorView(e) {
   if (e instanceof NoNetwork && Object.keys(window.Offline.all()).length) return downloads(true);
   view.innerHTML = '<div class="page"><p class="empty">' + esc(e instanceof NoNetwork ? 'No connection to ' + esc(HOST) + ', and nothing downloaded on this device.' : e.message || e) + '</p></div>';
@@ -221,18 +293,19 @@ async function home() {
     for (const c of d.continue) {
       const title = c.kind === 'episode' ? c.show.title : c.title;
       const sub = c.kind === 'episode' ? epLabel(c) + (c.position > 30 ? ' · ' + left(c) : ' · Up next') : (c.position > 30 ? left(c) : '');
-      const away = !playable(c);
-      h += '<a class="card wide' + (away ? ' away' : '') + '" href="#/play/' + c.id + '"><div class="img">' + img(whereYouStopped(c), title) +
-        (away ? '<span class="badge tag">On the drive</span>' : '') + (c.position > 30 ? bar(pct(c)) : '') + '</div>' +
+      const coming = preparing(c), away = !playable(c);
+      h += '<a class="card wide' + (away ? ' away' : '') + '" href="#/' + (away ? c.kind : 'play') + '/' + c.id + '"><div class="img">' + img(whereYouStopped(c), title) +
+        (away ? '<span class="badge tag">' + (coming ? coming.word : 'Not ready yet') + '</span>' : '') + '</div>' + seen(c) +
         '<div class="name">' + esc(title) + '</div><div class="meta">' + esc(sub) + '</div></a>';
     }
     h += '</div></section>';
   }
   const posters = (list, kind) => list.map((x) => {
-    const away = kind === 'show' ? x.on_server === 0 : x.where !== 'server';
-    const meta = kind === 'show'
-      ? (x.busy ? 'Copying' : away ? 'On the drive' : x.watched === x.total ? 'Watched' : x.seasons + ' season' + (x.seasons > 1 ? 's' : ''))
-      : (x.where === 'copying' || x.where === 'queued' ? 'Copying' : away ? 'On the drive' : [x.year || x.first_year, x.stereo ? '3D' : ''].filter(Boolean).join(' · '));
+    const away = kind === 'show' ? x.on_server === 0 : !playable(x);
+    const coming = kind === 'show' ? x.busy : preparing(x);
+    const meta = coming ? (coming.word || 'Getting ready') : away ? 'Not ready yet'
+      : kind === 'show' ? (x.watched === x.total ? 'Watched' : plural(x.seasons, 'season'))
+        : [x.year || x.first_year, x.stereo ? '3D' : ''].filter(Boolean).join(' · ');
     const done = kind === 'show' ? x.total && x.watched === x.total : x.watched;
     return '<a class="card' + (away ? ' away' : '') + '" href="#/' + kind + '/' + x.id + '"><div class="img">' +
       (x.art.poster ? img(x.art.poster, x.title) : '<div class="noart">' + esc(x.title) + '</div>') +
@@ -241,7 +314,7 @@ async function home() {
   }).join('');
   if (d.shows.length) h += '<section class="shelf"><h2>Series</h2><div class="strip">' + posters(d.shows, 'show') + '</div></section>';
   if (d.films.length) h += '<section class="shelf"><h2>Films</h2><div class="strip">' + posters(d.films, 'film') + '</div></section>';
-  if (!d.shows.length && !d.films.length) h += '<div class="page"><p class="empty">Nothing here yet. Plug the drive into ' + esc(HOST) + ': Catfin reads what’s on it, and you pick what comes over.</p></div>';
+  if (!d.shows.length && !d.films.length) h += '<div class="page"><p class="empty">Nothing here yet. Plug the drive into ' + esc(HOST) + ', and what’s on it shows up here.</p></div>';
   view.innerHTML = h;
   paint(view);
 }
@@ -252,11 +325,11 @@ function driveNote(d) {
   const waiting = d.queue.filter((q) => q.status === 'queued').length;
   if (d.connected && copying) {
     const p = copying.size ? Math.floor((100 * copying.bytes_done) / copying.size) : 0;
-    return '<a class="note" href="#/drive">' + I('drive') + '<span class="grow">Copying <b>' + esc(copying.title || copying.rel_path) + '</b> · ' + p + '%' +
-      (waiting ? ', ' + waiting + ' more after it' : '') + bar(p) + '</span></a>';
+    return '<a class="note" href="#/drive">' + ring(p) + '<span class="grow">Getting <b>' + esc(copying.title || copying.rel_path) + '</b> ready · ' + p + '%' +
+      (waiting ? ', ' + waiting + ' more after it' : '') + '</span></a>';
   }
   if (!d.connected && waiting) {
-    return '<a class="note" href="#/drive">' + I('drive') + '<span class="grow">' + waiting + ' file' + (waiting > 1 ? 's' : '') + ' waiting for the drive. Plug it into ' + esc(HOST) + ' and they come over.</span></a>';
+    return '<a class="note" href="#/drive">' + I('drive') + '<span class="grow">' + plural(waiting, 'video') + ' waiting for the drive. Plug it into ' + esc(HOST) + ' and they get ready by themselves.</span></a>';
   }
   return '';
 }
@@ -269,9 +342,12 @@ async function show(id) {
   if (picking && picking.show !== id) picking = null;
   renderShow(lastShow);
 }
+const sizes = (list) => bytes(list.reduce((n, e) => n + (e.size || 0), 0));
+const toDownload = (list) => list.filter((e) => (canDownload(e) && !window.Offline.byItem(e.id)) || phoneLater(e));
 function renderShow(d) {
   const id = d.id;
   driveOn = d.drive_connected;
+  driveRate = d.drive_rate || 0;
   const seasons = d.seasons.map((s) => s.season);
   let sel = showSeason[id];
   if (!seasons.includes(sel)) {
@@ -280,102 +356,120 @@ function renderShow(d) {
   }
   const upEp = d.seasons.flatMap((s) => s.episodes).find((e) => e.id === d.up_next);
   const eps = d.seasons.find((s) => s.season === sel).episodes;
-  const label = seasons.length > 1 ? 'season ' + sel : 'all';
-  const onDrive = eps.filter((e) => e.where === 'drive' || e.where === 'failed');
-  const onServer = eps.filter((e) => e.where === 'server');
-  const busy = eps.filter((e) => e.where === 'queued' || e.where === 'copying');
-  const phoneable = eps.filter((e) => (canDownload(e) && !window.Offline.byItem(e.id)) || phoneLater(e));
-  const sum = (list) => bytes(list.reduce((n, e) => n + (e.size || 0), 0));
-  let primary = '';
-  if (upEp) {
-    const resume = upEp.position > 30 && !upEp.watched;
-    primary = playable(upEp)
-      ? '<a class="btn main" href="#/play/' + upEp.id + '">' + I('play') + (resume ? 'Resume ' : 'Play ') + epLabel(upEp) + '</a>'
-      : '<button class="btn main" data-get="' + upEp.id + '">' + I('server') + 'Get ' + epLabel(upEp) + ' onto ' + esc(HOST) + '</button>';
-  }
+  const label = seasons.length > 1 ? 'season ' + sel : 'all episodes';
+  const away = eps.filter(notReady);
   let h = hero(d, {
-    facts: facts(d, [seasons.length + ' season' + (seasons.length > 1 ? 's' : ''), d.network]),
-    buttons: primary + '<button class="btn" data-watch-all="' + id + '" data-on="' + (d.watched === d.total ? 0 : 1) + '">' + I('check') +
-      (d.watched === d.total ? 'Unwatch all' : 'Mark all watched') + '</button>',
-    after: '<div class="row-actions">' + stars(id, d.rating) +
-      // Keep ready: the next episodes come onto the server by themselves, watched ones leave it later (Settings)
-      '<button class="pill' + (d.keep_ready ? ' on' : '') + '" data-keep="' + id + '" aria-pressed="' + !!d.keep_ready + '">' +
-      I(d.keep_ready ? 'check' : 'server') + '<span>' + (d.keep_ready ? 'Keeping ready' : 'Keep ready') + '</span></button></div>',
+    facts: facts(d, [plural(seasons.length, 'season'), d.network]),
+    buttons: upEp ? mainButton(upEp, epLabel(upEp)) : '',
+    after: '<div class="row-actions">' + stars(id, d.rating) + '</div>' + (upEp ? lineFor(upEp) : ''),
     fallback: upEp ? stillOf(upEp) : null,
   });
-  h += '<div class="page" style="padding-top:0">';
+  h += '<div class="page under">';
+  // The next episodes ready without asking: they come by themselves, watched ones go again later (Settings)
+  const after = { now: 'Watched ones are cleared once you’ve finished them.', day: 'Watched ones are cleared a day later.', week: 'Watched ones are cleared a week later.', never: 'Watched ones stay.' }[d.keep.after];
+  h += '<button class="switchrow" role="switch" data-keep="' + id + '" aria-checked="' + !!d.keep_ready + '"><span class="grow"><b>Always have the next ' + d.keep.ahead + ' episodes ready</b>' +
+    '<small>' + after + '</small></span><span class="switch"></span></button>';
   const on = picking && picking.show === id;
-  // the season tabs, and on the same line the way into Select mode (several episodes at once)
+  // the seasons, and on the same line the way into Select mode (several episodes at once) and what a whole season can be
   h += '<div class="seasonbar"><div class="seasons" role="tablist">' + (seasons.length > 1
-    ? seasons.map((s) => '<button role="tab" data-season="' + s + '" class="' + (s === sel ? 'on' : '') + '">Season ' + s + '</button>').join('') : '') + '</div>' +
-    (on ? '<button class="pill on" data-pick-done>' + I('x') + '<span>Done</span></button>'
-      : '<button class="pill" data-pick-start="' + id + '">' + I('check') + '<span>Select</span></button>') + '</div>';
-  h += '<div class="row-actions">' + (on
-    ? '<button class="link" data-pick-all="' + eps.map((e) => e.id).join(',') + '">' + I('check') + 'Select all of ' + label + '</button>'
-    : (onDrive.length ? '<button class="link" data-get="' + id + '" data-s="' + sel + '">' + I('server') + 'Get ' + label + ' onto ' + esc(HOST) + ' · ' + sum(onDrive) + '</button>' : '') +
-      (busy.length ? '<button class="link" data-cancel="' + id + '" data-s="' + sel + '">' + I('x') + 'Cancel ' + busy.length + ' waiting</button>' : '') +
-      (phoneable.length ? '<button class="link" data-phone-all="' + phoneable.map((e) => e.id).join(',') + '">' + I('download') + 'Download ' + label + ' · ' + sum(phoneable) + '</button>' : '') +
-      (onServer.length ? '<button class="link" data-remove="' + id + '" data-s="' + sel + '">' + I('trash') + 'Remove ' + label + ' from ' + esc(HOST) + '</button>' : '')) + '</div>';
-  if (onDrive.length && !driveOn) h += '<p class="faint" style="font-size:13px;margin:6px 0 0">The drive isn’t plugged into ' + esc(HOST) + ': what you get comes over at the next plug-in.</p>';
+    ? seasons.map((s) => '<button role="tab" data-season="' + s + '" class="' + (s === sel ? 'on' : '') + '">Season ' + s + '</button>').join('') : '<span class="on">Episodes</span>') + '</div>' +
+    (on ? '<button class="act" data-pick-done>Done</button>'
+      : '<button class="act" data-pick-start="' + id + '">Select</button><button class="iconbtn" data-season-menu aria-label="More for ' + label + '">' + I('more') + '</button>') + '</div>';
+  h += '<div class="seasonline">' + (on
+    ? '<button class="act" data-pick-all="' + eps.map((e) => e.id).join(',') + '">Select ' + label + '</button>'
+    : '<span>' + (eps.every(playable) ? 'All ready to watch' : eps.filter(playable).length + ' of ' + eps.length + ' ready to watch') + '</span>' +
+      (away.length ? '<button class="act" data-get="' + id + '" data-s="' + sel + '">' + I('ready') + '<span>Get ' + (away.length === eps.length ? 'all' : 'the other ' + away.length) + ' ready</span><small>' + sizes(away) + '</small></button>' : '')) + '</div>';
   h += '<ul class="eps' + (on ? ' picking' : '') + '">';
   for (const e of eps) {
-    const word = statusWord(e);
-    const line = [minutes(e.duration), e.airdate ? new Date(e.airdate).getFullYear() : '', word].filter(Boolean).map((x) => '<span>' + esc(x) + '</span>').join('') +
-      (e.imdb ? '<span class="chip imdb"><b>IMDb</b>' + e.imdb.toFixed(1) + '</span>' : '') + (e.position > 30 && !e.watched ? '<span>' + left(e) + '</span>' : '');
+    const line = [minutes(e.duration), e.airdate ? new Date(e.airdate).getFullYear() : ''].filter(Boolean).map((x) => '<span>' + esc(x) + '</span>').join('') +
+      (e.imdb ? '<span class="chip imdb"><b>IMDb</b>' + e.imdb.toFixed(1) + '</span>' : '') + (e.position > 30 && !e.watched ? '<span>' + left(e) + '</span>' : '') +
+      (trouble(e) ? '<span class="state red">' + trouble(e) + '</span>' : '');
     const card = '#/episode/' + e.id;
     const tag = on ? 'span' : 'a';
     const picked = on && picking.ids.has(e.id);
     h += '<li class="ep' + (playable(e) ? '' : ' away') + (picked ? ' picked' : '') + '" data-ep="' + e.id + '"' + (on ? ' data-pick="' + e.id + '"' : '') + '>' +
       '<' + tag + ' class="thumb"' + (on ? '' : ' href="' + (playable(e) ? '#/play/' + e.id : card) + '" aria-label="' + (playable(e) ? 'Play' : 'Open') + ' episode ' + e.episode + '"') + '>' + img(stillOf(e)) +
-      (on ? '<span class="tick">' + I('check') + '</span>' : '<span class="play">' + I(playable(e) ? 'play' : 'info') + '</span>') + (e.watched ? '' : bar(pct(e))) + '</' + tag + '>' +
+      (on ? '<span class="tick">' + I('check') + '</span>' : playable(e) ? '<span class="play">' + I('play') + '</span>' : '') + seen(e) + '</' + tag + '>' +
       '<' + tag + (on ? '' : ' href="' + card + '"') + '><div class="t"><span class="n">' + e.episode + '</span>' + esc(e.episode_title || 'Episode ' + e.episode) + '</div>' +
       '<div class="facts">' + line + '</div></' + tag + '>' +
-      '<div class="acts">' + (on ? '' : acts(e)) + '</div>' + (e.summary ? '<p class="sum">' + esc(e.summary) + '</p>' : '<span></span>') + '</li>';
+      '<div class="acts">' + (on ? '' : step(e) + '<span class="gap"></span>' + tick(e) + dots(e.id)) + '</div>' + (e.summary ? '<p class="sum">' + esc(e.summary) + '</p>' : '<span></span>') + '</li>';
   }
   h += '</ul></div>' + (on ? pickBar(d) : '');
   view.innerHTML = h;
   paint(view);
   view.querySelectorAll('[data-season]').forEach((b) => b.addEventListener('click', () => { showSeason[id] = Number(b.dataset.season); renderShow(d); }));
+  const strip = $('.seasons'), tab = $('.seasons .on');
+  strip.scrollLeft = tab.offsetLeft - strip.offsetLeft - (strip.clientWidth - tab.offsetWidth) / 2;  // (many seasons: the open one in sight)
+  const m = $('[data-season-menu]');
+  if (m) m.addEventListener('click', () => seasonMenu(d, sel, label, eps));
+  watch('#/show/' + id);
+}
+// The white button: play it, or get it ready. One thing at a time, with what it takes written under it (lineFor).
+function mainButton(e, which = '') {
+  const resume = e.position > 30 && !e.watched;
+  const w = which ? ' ' + which : '';
+  if (playable(e)) return '<a class="btn main" href="#/play/' + e.id + '">' + I('play') + (resume ? 'Resume' : 'Play') + w + '</a>';
+  const coming = preparing(e);
+  if (coming) return '<button class="btn" data-menu="' + e.id + '" data-busy="' + e.id + '">' + ring(coming.p) + '<span>' + coming.word + '</span></button>';
+  return notReady(e) ? '<button class="btn main" data-get="' + e.id + '">' + I('ready') + 'Get' + (w || ' it') + ' ready</button>' : '';
+}
+function lineFor(e) {
+  const s = e.where === 'gone' ? 'This isn’t in the collection any more.'
+    : e.where === 'failed' ? 'Couldn’t copy it from the drive' + (e.copy && e.copy.message ? ': ' + e.copy.message : '.')
+      : e.where === 'drive' ? (driveOn ? (waitFor(e.size) ? 'Takes ' + waitFor(e.size) + '.' : 'Takes a few minutes.') : 'Starts once the drive is plugged into ' + HOST + '.') + ' Then it plays on all your devices.'
+        : e.where === 'queued' && !driveOn ? 'It gets ready once the drive is plugged into ' + HOST + '.'
+          : preparing(e) ? 'You can leave this page, it carries on by itself.' : trouble(e) ? trouble(e) + '.' : '';
+  return s ? '<p class="under-btn">' + esc(s) + '</p>' : '';
+}
+function seasonMenu(d, sel, label, eps) {
+  const rows = [], busy = eps.filter((e) => e.where === 'queued' || e.where === 'copying'), ready = eps.filter((e) => e.where === 'server');
+  const away = eps.filter(notReady), dl = toDownload(eps), s = d.seasons.length > 1 ? sel : undefined;
+  if (away.length) rows.push({ icon: 'ready', t: 'Get ' + plural(away.length, 'episode') + ' ready to watch', s: sizes(away) + (waitFor(1) ? ', ' + waitFor(away.reduce((n, e) => n + e.size, 0)) : '') + '. ' + (driveOn ? 'One after the other: the first is ready soonest.' : 'Starts once the drive is plugged in.'), go: () => getReady(d.id, s) });
+  if (busy.length) rows.push({ icon: 'x', t: 'Stop getting ' + plural(busy.length, 'episode') + ' ready', go: () => stopReady(d.id, s) });
+  if (dl.length) rows.push({ icon: 'download', t: 'Download ' + plural(dl.length, 'episode') + ' to this ' + THIS, s: 'To watch without internet. ' + sizes(dl) + '.', go: () => download(dl.map((e) => e.id)) });
+  if (ready.length) rows.push({ icon: 'trash', t: 'Free up space', s: 'Takes ' + plural(ready.length, 'ready episode') + ' away (' + sizes(ready) + '). They stay in your collection.', go: () => freeUp(d.id, s, ready.length) });
+  const all = d.watched === d.total;
+  rows.push({ icon: 'check', t: all ? 'Mark the whole series as not watched' : 'Mark the whole series as watched', go: () => act(() => post('/api/watched', { item: d.id, watched: !all })) });
+  menu(label.charAt(0).toUpperCase() + label.slice(1), rows);
 }
 
 // the bar at the bottom in Select mode: what the ticked episodes can be, with their sizes
 function pickBar(d) {
   const chosen = d.seasons.flatMap((s) => s.episodes).filter((e) => picking.ids.has(e.id));
-  const sum = (list) => bytes(list.reduce((n, e) => n + (e.size || 0), 0));
-  const get = chosen.filter((e) => e.where === 'drive' || e.where === 'failed');
-  const phone = chosen.filter((e) => (canDownload(e) && !window.Offline.byItem(e.id)) || phoneLater(e));
-  const onSrv = chosen.filter((e) => e.where === 'server');
-  const btn = (act, ic, word, list) => list.length ? '<button class="btn" data-bulk="' + act + '">' + I(ic) + word + ' ' + list.length + (act === 'watched' ? '' : ' · ' + sum(list)) + '</button>' : '';
+  const btn = (act, ic, word, list) => list.length ? '<button class="btn" data-bulk="' + act + '">' + I(ic) + word + (list.length < chosen.length ? ' ' + list.length : '') + (act === 'watched' ? '' : ' <small>' + sizes(list) + '</small>') + '</button>' : '';
   return '<div class="pickbar"><div class="count">' + (chosen.length ? chosen.length + ' selected' : 'Tap episodes to select them') + '</div><div class="btns">' +
-    btn('get', 'server', 'Get', get) + btn('phone', 'download', 'Download', phone) + btn('remove', 'trash', 'Remove', onSrv) +
-    btn('watched', 'check', 'Watched', chosen) + '</div></div>';
+    btn('get', 'ready', 'Get ready', chosen.filter(notReady)) + btn('phone', 'download', 'Download', toDownload(chosen)) +
+    btn('remove', 'trash', 'Free up', chosen.filter((e) => e.where === 'server')) + btn('watched', 'check', 'Watched', chosen) + '</div></div>';
 }
+
+// the buttons of a film or an episode on its own page: play or get ready, download, and the rest behind the dots
+function itemButtons(e) {
+  const d = window.Offline.byItem(e.id);
+  const dl = d && d.state === 'done' ? '<button class="btn" data-menu="' + e.id + '">' + I('phone') + 'On this ' + THIS + '</button>'
+    : d && d.state === 'downloading' ? '<button class="btn" data-menu="' + e.id + '">' + ring((window.Offline.progress(d.fid) || {}).total ? Math.floor((100 * window.Offline.progress(d.fid).done) / window.Offline.progress(d.fid).total) : 0) + 'Downloading</button>'
+      : window.Offline.wanted(e.id) ? '<button class="btn" data-menu="' + e.id + '">' + I('download') + 'Downloads when ready</button>'
+        : canDownload(e) || phoneLater(e) ? '<button class="btn" data-phone="' + e.id + '">' + I('download') + 'Download</button>' : '';
+  return mainButton(e) + dl;
+}
+let lastItem = null;               // the film or episode page's data, for its menu
 
 // one episode on its own: a big still, the whole summary, everything that can be done with it
 async function episode(id) {
-  const e = await get('/api/item/' + id);
+  const e = lastItem = await get('/api/item/' + id);
   if (e.kind !== 'episode') { location.hash = '#/film/' + id; return; }
   driveOn = e.drive_connected;
+  driveRate = e.drive_rate || 0;
   const resume = e.position > 30 && !e.watched;
-  const primary = playable(e)
-    ? '<a class="btn main" href="#/play/' + id + '">' + I('play') + (resume ? 'Resume' : 'Play') + '</a>'
-    : e.where === 'drive' || e.where === 'failed' ? '<button class="btn main" data-get="' + id + '">' + I('server') + 'Get onto ' + esc(HOST) + '</button>' : '';
-  const notes = [];
-  if (resume) notes.push(left(e));
-  if (e.where === 'drive' && !driveOn) notes.push('On the drive: it comes over at the next plug-in.');
-  if (e.where === 'server' && statusWord(e)) notes.push(statusWord(e) + ' (a minute or two)');
   let h = '<div class="page epcard fade-in"><a class="link" href="#/show/' + e.show.id + '">' + I('back') + esc(e.show.title) + '</a>' +
-    '<div class="still">' + img(stillOf(e) || e.show.art.backdrop) + (resume ? bar(pct(e)) : '') +
+    '<div class="still">' + img(stillOf(e) || e.show.art.backdrop) + seen(e) +
     (playable(e) ? '<a class="bigplay" href="#/play/' + id + '" aria-label="Play">' + I('play') + '</a>' : '') + '</div>' +
-    '<div class="dim" style="font-weight:600;margin-top:16px">' + esc(e.show.title) + ' · ' + epLabel(e) + '</div>' +
-    '<h1 style="font-size:clamp(26px,5vw,40px);margin-top:4px">' + esc(e.episode_title || 'Episode ' + e.episode) + '</h1>' +
-    '<div class="facts" style="margin-top:10px">' + [minutes(e.duration), e.airdate ? new Date(e.airdate).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' }) : '', e.size ? bytes(e.size) : '']
+    '<div class="from">' + esc(e.show.title) + ' · ' + epLabel(e) + '</div>' +
+    '<h1>' + esc(e.episode_title || 'Episode ' + e.episode) + '</h1>' +
+    '<div class="facts">' + [minutes(e.duration), e.airdate ? new Date(e.airdate).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' }) : '', resume ? left(e) : '']
       .filter(Boolean).map((x) => '<span>' + esc(x) + '</span>').join('') + (e.imdb ? '<span class="chip imdb"><b>IMDb</b>' + e.imdb.toFixed(1) + '</span>' : '') + '</div>' +
     (e.summary ? '<p class="sumfull">' + esc(e.summary) + '</p>' : '') +
-    '<div class="btns" style="display:flex;flex-wrap:wrap;gap:10px;margin-top:18px">' + primary +
-    (e.where === 'server' ? '<button class="btn" data-remove="' + id + '">' + I('trash') + 'Remove from ' + esc(HOST) + '</button>' : '') + '</div>' +
-    '<div class="row-actions">' + stars(id, e.rating) + '<span style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">' + acts(e, { noGet: true, noRemove: true }) + '</span></div>' +
-    (notes.length ? '<p class="dim" style="font-size:13px;margin:12px 0 0">' + notes.map(esc).join(' · ') + '</p>' : '');
+    '<div class="btns">' + itemButtons(e) + '</div>' + lineFor(e) +
+    '<div class="row-actions">' + stars(id, e.rating) + '<span class="pair">' + tick(e) + dots(id) + '</span></div>';
   if (e.prev || e.next) {
     const nb = e.next_brief;
     h += '<div class="neighbours">' + (e.prev ? '<a href="#/episode/' + e.prev + '"><span class="dim">Previous episode</span></a>' : '<span></span>') +
@@ -383,31 +477,24 @@ async function episode(id) {
   }
   view.innerHTML = h + '</div>';
   paint(view);
+  watch('#/episode/' + id);
 }
 
 async function film(id) {
-  const d = await get('/api/item/' + id);
+  const d = lastItem = await get('/api/item/' + id);
   driveOn = d.drive_connected;
+  driveRate = d.drive_rate || 0;
   const resume = d.position > 30 && !d.watched;
   const fallback = d.file_id && d.duration ? '/thumb/' + d.file_id + '/' + Math.round(d.duration * 0.3 / 10) * 10 + '.jpg' : null;
-  const primary = playable(d)
-    ? '<a class="btn main" href="#/play/' + id + '">' + I('play') + (resume ? 'Resume' : 'Play') + '</a>'
-    : d.where === 'drive' || d.where === 'failed' ? '<button class="btn main" data-get="' + id + '">' + I('server') + 'Get onto ' + esc(HOST) + '</button>' : '';
-  const notes = [];
-  if (resume) notes.push(left(d));
-  if (d.where === 'drive' && !driveOn) notes.push('On the drive: it comes over at the next plug-in.');
-  if (d.where === 'queued' || d.where === 'copying') notes.push('Coming over from the drive.');
-  if (d.file && statusWord(d)) notes.push(statusWord(d));
-  if (d.stereo) notes.push('3D side by side: both eyes for now; a VR mode for headsets comes later.');
   view.innerHTML = hero(d, {
-    facts: facts(d, [minutes(d.duration || (d.runtime && d.runtime * 60)), d.stereo ? '3D' : '']),
-    buttons: primary + (d.where === 'server' ? '<button class="btn" data-remove="' + id + '">' + I('trash') + 'Remove</button>' : ''),
-    after: '<div class="row-actions">' + stars(id, d.rating) + '<span style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">' + acts(d, { noGet: true, noRemove: true }) + '</span></div>' +
-      (notes.length ? '<p class="dim" style="font-size:13px;margin:12px 0 0">' + notes.map(esc).join(' · ') + '</p>' : '') +
-      (resume && d.where === 'server' ? '<div class="bar" style="max-width:280px;margin-top:10px"><i data-w="' + pct(d) + '"></i></div>' : ''),
+    facts: facts(d, [minutes(d.duration || (d.runtime && d.runtime * 60)), d.stereo ? '3D' : '', resume ? left(d) : '']),
+    buttons: itemButtons(d),
+    after: lineFor(d) + (resume ? bar(pct(d)) : '') + '<div class="row-actions">' + stars(id, d.rating) + '<span class="pair">' + tick(d) + dots(id) + '</span></div>' +
+      (d.stereo ? '<p class="under-btn">3D side by side: both eyes for now; a VR mode for headsets comes later.</p>' : ''),
     fallback,
   });
   paint(view);
+  watch('#/film/' + id);
 }
 
 let pollTimer;
@@ -415,23 +502,41 @@ function poll(hash, fn, ms) {
   clearTimeout(pollTimer);
   pollTimer = setTimeout(() => { if (location.hash === hash) fn().catch(() => {}); }, ms);
 }
+// Something on this page is getting ready: its circle and number move by themselves, and once something changed (it is
+// ready, the next one started) the page is drawn again.
+function watch(hash) {
+  clearTimeout(pollTimer);
+  if (!view.querySelector('[data-busy]')) return;
+  poll(hash, async () => {
+    const [, page, id] = hash.split('/');
+    const list = page === 'show' ? (await get('/api/show/' + id)).seasons.flatMap((s) => s.episodes) : [await get('/api/item/' + id)];
+    if (location.hash !== hash) return;
+    let same = true;
+    view.querySelectorAll('[data-busy]').forEach((b) => {
+      const e = list.find((x) => x.id === b.dataset.busy), c = e && preparing(e);
+      if (!c || (c.word === 'Almost ready') !== (b.textContent === 'Almost ready') || /\d%/.test(c.word) !== /\d%/.test(b.textContent)) { same = false; return; }
+      b.querySelector('span').textContent = c.word;
+      b.querySelector('.p').setAttribute('stroke-dasharray', c.p + ' 100');
+    });
+    if (same) watch(hash); else if (!document.querySelector('.sheet-wrap') && !picking) route(); else watch(hash);
+  }, 3000);
+}
 
 async function driveView() {
   const [d, s] = await Promise.all([get('/api/drive'), get('/api/status')]);
   let h = '<div class="page"><h1>Drive</h1>' +
-    '<div class="note">' + I('drive') + '<span class="grow"><b>' + (d.connected ? 'Plugged into ' + esc(HOST) + '' : 'Not plugged in') + '</b><div class="dim" style="font-size:13px;margin-top:2px">' +
-    (d.connected ? (esc(d.message || '') + ' It is only read: pull it whenever you like.')
-      : d.last_seen ? 'Last seen ' + new Date(d.last_seen * 1000).toLocaleString() + '.' : 'Not seen yet.') + '</div></span></div>' +
-    '<dl class="kv"><dt>On the drive</dt><dd>' + d.files + ' videos · ' + bytes(d.bytes) + '</dd><dt>On ' + esc(HOST) + '</dt><dd>' + bytes(s.server_bytes) + ' · ' + bytes(s.free_bytes) + ' free</dd></dl>';
+    '<p class="lead">Your whole collection is on the drive. To watch something, get it ready: ' + esc(HOST) + ' makes a copy that plays on all your devices, also when the drive is unplugged.</p>' +
+    '<dl class="kv"><dt>The drive</dt><dd>' + (d.connected ? 'Plugged in. You can pull it whenever you like.' : 'Not plugged in' + (d.last_seen ? ' · last seen ' + new Date(d.last_seen * 1000).toLocaleString() : '')) + '</dd>' +
+    '<dt>Collection</dt><dd>' + plural(d.files, 'video') + ' · ' + bytes(d.bytes) + '</dd><dt>Ready to watch</dt><dd>' + bytes(s.server_bytes) + ' · room for ' + bytes(s.free_bytes) + ' more</dd></dl>';
   if (d.queue.length) {
-    h += '<h2>Coming over</h2><ul class="list">' + d.queue.map((q) => {
+    h += '<h2>Getting ready</h2><ul class="list">' + d.queue.map((q) => {
       const p = q.size ? Math.floor((100 * q.bytes_done) / q.size) : 0;
-      const what = q.status === 'copying' ? p + '%' + (d.speed_bps ? ' · ' + bytes(d.speed_bps) + '/s · ' + clock((q.size - q.bytes_done) / d.speed_bps) + ' left' : '')
-        : q.status === 'failed' ? 'failed: ' + esc(q.message || '') : d.connected ? 'next' : 'waiting for the drive';
+      const what = q.status === 'copying' ? p + '%' + (d.speed_bps ? ' · ' + clock((q.size - q.bytes_done) / d.speed_bps) + ' left' : '')
+        : q.status === 'failed' ? 'couldn’t copy it: ' + esc(q.message || '') : d.connected ? 'next in line' : 'waiting for the drive';
       return '<li><span class="grow"><div class="t">' + esc(q.title || q.rel_path) + '</div><div class="d">' + bytes(q.size) + ' · ' + what + '</div>' + (q.status === 'copying' ? bar(p) : '') + '</span></li>';
     }).join('') + '</ul>';
   } else {
-    h += '<p class="empty">Nothing waiting. On a show or a film, “Get onto ' + esc(HOST) + '” brings it over; “Remove” frees the space again, and it stays on the drive.</p>';
+    h += '<p class="empty">Nothing is getting ready right now.</p>';
   }
   view.innerHTML = h + '</div>';
   paint(view);
@@ -443,13 +548,13 @@ async function downloads(offline = false) {
   const sp = await window.Offline.space().catch(() => ({}));
   let h = '<div class="page"><h1>Downloads</h1>' + (offline ? '<div class="note">' + I('phone') + '<span class="grow"><b>Offline.</b> No connection to ' + esc(HOST) + ': here is what this device has.</span></div>' : '') +
     '<dl class="kv"><dt>On this device</dt><dd>' + bytes(sp.used || 0) + (sp.quota ? ' · room for about ' + bytes(Math.max(0, sp.quota - (sp.usage || 0))) + ' more' : '') + '</dd></dl>';
-  if (!window.Offline.supported() && !offline) h += '<p class="dim" style="font-size:13px">Downloads need the address to start with https:// (the installed app always does).</p>';
+  if (!window.Offline.supported() && !offline) h += '<p class="setting-note">Downloads need the address to start with https:// (the installed app always does).</p>';
   const waiting = Object.keys(window.Offline.wants()).length;
   if (waiting) {
-    h += '<div class="note">' + I('download') + '<span class="grow"><b>' + waiting + ' waiting</b> to come onto ' + esc(HOST) + ' first. They download to this phone by themselves once ' + esc(HOST) + ' has them ready, while the app is open.</span></div>';
+    h += '<div class="note">' + I('download') + '<span class="grow"><b>' + waiting + ' waiting</b> to get ready first. They download by themselves after that, while Catfin is open.</span></div>';
   }
   if (!list.length && !waiting) {
-    h += '<p class="empty">Nothing downloaded yet. On any episode or film, tap <b>Download</b>: if it is still on the drive, it comes onto ' + esc(HOST) + ' first and then downloads here by itself. Best at home, on Wi-Fi.</p>';
+    h += '<p class="empty">Nothing downloaded yet. Tap <b>Download</b> on any episode or film to watch it without internet. Best at home, on Wi-Fi.</p>';
   }
   h += '<ul class="list">';
   for (const d of list) {
@@ -479,16 +584,16 @@ async function about() {
   let h = '<div class="page"><h1>Settings</h1>' +
     '<h2>Sound</h2><ul class="choices">' + Object.entries(LANG_NAMES).map(([k, w]) => choice('audio', k, w, p.audio === k)).join('') +
     choice('audio', 'orig', 'The file’s own soundtrack', p.audio === 'orig') + '</ul>' +
-    '<p class="setting-note">A browser plays one soundtrack per video, so ' + esc(HOST) + ' keeps this language when it gets an episode ready (English when a file doesn’t have it). Changing it redoes the episodes on ' + esc(HOST) + ' that have this language, a minute or two each.</p>' +
+    '<p class="setting-note">A browser plays one soundtrack per video, so this is the one you get (English when a file doesn’t have it). After a change, the ready episodes take a minute or two each to switch.</p>' +
     '<h2>Subtitles</h2><ul class="choices">' + choice('subs', 'off', 'Off', p.subs === 'off') + Object.entries(LANG_NAMES).map(([k, w]) => choice('subs', k, w, p.subs === k)).join('') + '</ul>' +
     '<p class="setting-note">Shown whenever an episode has them in this language. In the player you can switch them for the moment; that becomes the setting.</p>' +
-    '<h2>Keep ready</h2><ul class="choices">' + [2, 3, 5].map((n) => choice('keep_ahead', n, 'The next ' + n + ' episodes', p.keep_ahead === n)).join('') + '</ul>' +
-    '<ul class="choices">' + [['now', 'Watched ones leave once you’ve finished them'], ['day', 'Watched ones leave a day later'], ['week', 'Watched ones leave a week later'], ['never', 'Watched ones stay']]
+    '<h2>Next episodes</h2><p class="setting-note">For the series where you switch on “Always have the next episodes ready”.</p><ul class="choices">' + [2, 3, 5].map((n) => choice('keep_ahead', n, n + ' episodes ready', p.keep_ahead === n)).join('') + '</ul>' +
+    '<ul class="choices">' + [['now', 'Watched ones are cleared once you’ve finished them'], ['day', 'Watched ones are cleared a day later'], ['week', 'Watched ones are cleared a week later'], ['never', 'Watched ones stay']]
       .map(([k, w]) => choice('keep_after', k, w, p.keep_after === k)).join('') + '</ul>' +
-    '<p class="setting-note">For the shows where you turn on Keep ready (on the show’s page): ' + esc(HOST) + ' fetches the next episodes from the drive by itself, and clears watched ones; the drive keeps them, and so do your place and ticks. Turning it off keeps what is there.</p>' +
+    '<p class="setting-note">Clearing only frees the space: they stay in your collection, and so do your place and ticks.</p>' +
     '<h2>About Catfin</h2><dl class="kv">' +
     '<dt>Library</dt><dd>' + s.shows + ' series, ' + s.episodes + ' episodes, ' + s.films + ' films</dd>' +
-    '<dt>' + esc(Host()) + '</dt><dd>' + bytes(s.server_bytes) + ' of videos · ' + bytes(s.free_bytes) + ' free</dd>' +
+    '<dt>Ready to watch</dt><dd>' + bytes(s.server_bytes) + ' on ' + esc(HOST) + ' · ' + bytes(s.free_bytes) + ' free</dd>' +
     '<dt>Getting ready</dt><dd>' + (s.converting ? esc(s.converting.rel_path.split('/').pop()) + ' · ' + Math.round((s.converting.progress || 0) * 100) + '%' : 'nothing') +
     (s.convert_queue > 1 ? ' · ' + (s.convert_queue - 1) + ' more' : '') + '</dd>' +
     '<dt>This device</dt><dd>' + device() + '</dd><dt>Version</dt><dd>' + esc(s.version) + '</dd></dl>' +
@@ -496,7 +601,7 @@ async function about() {
   if (s.problems.length) {
     h += '<h2>Files that can’t play</h2><ul class="list">' + s.problems.map((p) => '<li><span class="grow"><div class="t">' + esc(p.rel_path.split('/').pop()) + '</div><div class="d">' + esc(p.status) + (p.error ? ': ' + esc(p.error) : '') + '</div></span></li>').join('') + '</ul>';
   }
-  view.innerHTML = h + '<p class="faint" style="font-size:12.5px;margin-top:40px">Pictures and descriptions: TVmaze, IMDb, Wikipedia and Wikidata. Ratings: IMDb, Rotten Tomatoes.</p></div>';
+  view.innerHTML = h + '<p class="credits">Pictures and descriptions: TVmaze, IMDb, Wikipedia and Wikidata. Ratings: IMDb, Rotten Tomatoes.</p></div>';
   $('#rescan').addEventListener('click', async () => { await post('/api/rescan', {}); toast('Looking…'); setTimeout(() => route(), 3000); });
 }
 
@@ -505,8 +610,37 @@ async function act(fn, done) {
   try { const r = await fn(); if (done) toast(done(r)); } catch (e) { toast(esc(e instanceof NoNetwork ? 'No connection to ' + esc(HOST) + '.' : e.message || e)); }
   route();
 }
+const getReady = (item, season) => act(() => post('/api/get', { item, season }), (r) => !r.queued ? 'Nothing left to get ready'
+  : driveOn ? 'Getting ready' + (waitFor(r.bytes) ? ', ' + waitFor(r.bytes) : '') + '. It carries on by itself.' : 'Gets ready once the drive is plugged in.');
+const stopReady = (item, season) => act(() => post('/api/cancel', { item, season }), () => 'Stopped');
+// (one at a time from its menu, where the row already said what it does; a whole season asks first)
+async function freeUp(item, season, n = 1) {
+  if (n > 1 && !(await ask({ title: 'Free up space?', text: plural(n, 'ready episode') + ' would have to get ready again before you can watch them. They stay in your collection, and so do your place and ticks.', ok: 'Free up', danger: true }))) return;
+  return act(() => post('/api/remove', { item, season }), (r) => r.removed ? bytes(r.bytes) + ' freed' + (r.kept ? '. ' + r.kept + ' kept: not on the drive any more.' : '') : 'Kept: it’s not on the drive any more, so this is the only copy.');
+}
+async function download(ids) {
+  let later = 0;
+  for (const id of ids) {
+    try { if ((await toPhone(id)) === 'later') later += 1; } catch (e) { toast(esc(e instanceof NoNetwork ? 'No connection to ' + HOST + '.' : e.message || e)); return route(); }
+  }
+  toast(!later ? 'Downloading to this ' + THIS + '…' : later === ids.length ? 'It gets ready first, then downloads by itself. Keep Catfin open, or open it again later.'
+    : 'Downloading. ' + later + ' still have to get ready and follow by themselves.', later ? 7000 : 2500);
+  return route();
+}
+async function dropDownload(fid) {
+  await window.Offline.remove(fid);
+  toast('Deleted from this ' + THIS, 1500);
+  return route();
+}
 document.addEventListener('click', async (ev) => {
   const t = (sel) => ev.target.closest(sel);
+  const m = t('[data-menu]');
+  if (m) {
+    ev.preventDefault();
+    const e = (lastShow ? lastShow.seasons.flatMap((s) => s.episodes) : []).concat(lastItem || []).reverse().find((x) => x.id === m.dataset.menu);
+    if (e) menu(e.kind === 'episode' ? epLabel(e) + (e.episode_title ? ' · ' + e.episode_title : '') : e.title, menuRows(e));
+    return;
+  }
   const more = t('[data-more]');
   if (more) { more.classList.toggle('open'); return; }
   const pref = t('[data-pref]');
@@ -516,7 +650,7 @@ document.addEventListener('click', async (ev) => {
     try {
       const r = await post('/api/prefs', { [kind]: kind === 'keep_ahead' ? Number(v) : v });
       prefsCache = r;
-      if (kind === 'audio') toast(r.redo ? r.redo + ' episode' + (r.redo > 1 ? 's' : '') + ' on ' + esc(HOST) + ' get redone with this soundtrack.' : 'Saved. New episodes get this soundtrack.', 4000);
+      if (kind === 'audio') toast(r.redo ? r.redo + ' ready episode' + (r.redo > 1 ? 's' : '') + ' switch to this soundtrack in a few minutes.' : 'Saved. New episodes get this soundtrack.', 4000);
       else toast('Saved', 1500);
     } catch (e) { toast(esc(e.message || e)); }
     return;
@@ -544,8 +678,7 @@ document.addEventListener('click', async (ev) => {
     const chosen = lastShow.seasons.flatMap((s) => s.episodes).filter((e) => picking.ids.has(e.id));
     const kind = bulk.dataset.bulk;
     const nRemove = chosen.filter((e) => e.where === 'server').length;
-    if (kind === 'remove' && !(await ask({ title: 'Remove ' + nRemove + ' episode' + (nRemove > 1 ? 's' : '') + ' from ' + esc(HOST) + '?',
-      text: 'They stay on the drive, and so do your place and ticks. You can get them back any time.', ok: 'Remove', danger: true }))) return;
+    if (kind === 'remove' && !(await ask({ title: 'Free up space?', text: plural(nRemove, 'ready episode') + ' would have to get ready again before you can watch ' + (nRemove > 1 ? 'them' : 'it') + '. Nothing leaves your collection.', ok: 'Free up', danger: true }))) return;
     bulk.disabled = true;
     try {
       for (const e of chosen) {
@@ -554,7 +687,7 @@ document.addEventListener('click', async (ev) => {
         else if (kind === 'remove' && e.where === 'server') await post('/api/remove', { item: e.id });
         else if (kind === 'watched') await post('/api/watched', { item: e.id, watched: true });
       }
-      toast({ get: 'Coming over from the drive', phone: 'On their way to this phone: what is still on the drive comes onto ' + esc(HOST) + ' first', remove: 'Removed from ' + esc(HOST) + '', watched: 'Marked as watched' }[kind], 5000);
+      toast({ get: driveOn ? 'Getting ready. It carries on by itself.' : 'Gets ready once the drive is plugged in.', phone: 'Downloading to this ' + THIS + '; what isn’t ready yet follows by itself', remove: 'Done. They are still in your collection.', watched: 'Marked as watched' }[kind], 5000);
     } catch (e) { toast(esc(e instanceof NoNetwork ? 'No connection to ' + esc(HOST) + '.' : e.message || e)); }
     picking = null;
     return route();
@@ -579,51 +712,20 @@ document.addEventListener('click', async (ev) => {
   }
   const keepBtn = t('[data-keep]');
   if (keepBtn) {
-    const on = keepBtn.getAttribute('aria-pressed') !== 'true';
+    const on = keepBtn.getAttribute('aria-checked') !== 'true';
+    keepBtn.setAttribute('aria-checked', on);
     keepBtn.disabled = true;
-    return act(async () => [await post('/api/keep', { item: keepBtn.dataset.keep, on }), await prefs()], ([r, p]) => {
-      const after = { now: 'once you’ve finished them', day: 'a day after you watch them', week: 'a week after you watch them', never: '' }[p.keep_after];
-      if (!r.on) return 'Off. What’s on ' + esc(HOST) + ' stays' + (r.cancelled ? '; ' + r.cancelled + ' waiting cop' + (r.cancelled > 1 ? 'ies' : 'y') + ' dropped.' : '.');
-      return 'The next ' + p.keep_ahead + ' episodes stay ready on ' + esc(HOST) + (after ? '; watched ones leave it ' + after : '') + '. Settings has the numbers.' +
-        (r.queued ? ' ' + r.queued + ' coming over' + (driveOn ? '.' : ' when the drive is plugged in.') : '');
-    });
+    return act(async () => [await post('/api/keep', { item: keepBtn.dataset.keep, on }), await prefs()], ([r, p]) => !r.on ? 'Off. What’s ready stays.'
+      : 'On.' + (r.queued ? ' ' + plural(r.queued, 'episode') + (driveOn ? ' getting ready now.' : ' get ready once the drive is plugged in.') : ' The next ' + p.keep_ahead + ' are ready.'));
   }
-  const b = t('[data-watch-all],[data-get],[data-cancel],[data-remove],[data-phone],[data-phone-all],[data-unphone],[data-unwant]');
+  const b = t('[data-get],[data-phone],[data-unphone]');
   if (!b) return;
   ev.preventDefault();
-  const season = b.dataset.s !== undefined ? Number(b.dataset.s) : undefined;
-  const body = (item) => (season !== undefined ? { item, season } : { item });
-  if (b.dataset.watchAll) return act(() => post('/api/watched', { item: b.dataset.watchAll, watched: b.dataset.on === '1' }));
-  if (b.dataset.get) return act(() => post('/api/get', body(b.dataset.get)), (r) => r.queued ? 'Coming over: ' + bytes(r.bytes) + (driveOn ? '' : ', at the next plug-in') : 'Nothing to get');
-  if (b.dataset.cancel) return act(() => post('/api/cancel', body(b.dataset.cancel)), () => 'Cancelled');
-  if (b.dataset.remove) {
-    if (!(await ask({ title: season !== undefined ? 'Remove the whole season from ' + esc(HOST) + '?' : 'Remove from ' + esc(HOST) + '?',
-      text: 'It stays on the drive, and so do your place and ticks. You can get it back any time.', ok: 'Remove', danger: true }))) return;
-    return act(() => post('/api/remove', body(b.dataset.remove)), (r) => 'Removed, ' + bytes(r.bytes) + ' freed' + (r.kept ? '. ' + r.kept + ' kept: the drive no longer has ' + (r.kept > 1 ? 'them' : 'it') : ''));
-  }
-  if (b.dataset.phone || b.dataset.phoneAll) {
-    const ids = (b.dataset.phone || b.dataset.phoneAll).split(',');
-    let later = 0;
-    for (const id of ids) {
-      try { if ((await toPhone(id)) === 'later') later += 1; } catch (e) { toast(esc(e instanceof NoNetwork ? 'No connection to ' + esc(HOST) + '.' : e.message || e)); return route(); }
-    }
-    toast(later ? (later === ids.length ? 'Coming onto ' + esc(HOST) + ' first, then it downloads to this phone by itself. Keep the app open, or open it again later.'
-      : 'Downloading; ' + later + ' still come onto ' + esc(HOST) + ' first and follow by themselves.') : 'Downloading to this phone…', later ? 7000 : 2500);
-    return route();
-  }
-  if (b.dataset.unwant) {
-    window.Offline.unwant(b.dataset.unwant);
-    toast('Won’t download to this phone', 1500);
-    return route();
-  }
-  if (b.dataset.unphone) {
-    const dl = Object.values(window.Offline.all()).find((x) => x.fid === b.dataset.unphone);
-    if (dl && dl.state === 'done' && !(await ask({ title: 'Delete from this phone?',
-      text: 'It frees ' + bytes(dl.size) + ' here. It stays on ' + esc(HOST) + ', and you can download it again.', ok: 'Delete', danger: true }))) return;
-    await window.Offline.remove(b.dataset.unphone);
-    toast('Deleted from this device', 1500);
-    return route();
-  }
+  if (b.dataset.get) return getReady(b.dataset.get, b.dataset.s !== undefined ? Number(b.dataset.s) : undefined);
+  if (b.dataset.phone) return download([b.dataset.phone]);
+  const dl = Object.values(window.Offline.all()).find((x) => x.fid === b.dataset.unphone);
+  if (dl && dl.state === 'done' && !(await ask({ title: 'Delete the download?', text: 'It frees ' + bytes(dl.size) + ' on this ' + THIS + '. You can still stream it, and download it again.', ok: 'Delete', danger: true }))) return;
+  return dropDownload(b.dataset.unphone);
 });
 
 // ---------- press and hold an episode: Select mode, with that episode ticked (as in a phone's gallery)
@@ -697,7 +799,7 @@ window.Offline.onChange(() => {
 });
 
 window.Catfin = { get, post, toast, hideToast, esc, clock, bytes, epLabel, device, route, NoNetwork, stillOf, minutes, ask,
-  prefs, setPrefs: (p) => { prefsCache = p; }, host: () => HOST };
+  sheet, waitFor: (item) => { driveRate = item.drive_rate || 0; return waitFor(item.size); }, prefs, setPrefs: (p) => { prefsCache = p; }, host: () => HOST };
 // the server's name from its config (the last one known is used meanwhile, and offline)
 prefs().then((p) => {
   if (!p.server_name || p.server_name === HOST) return;

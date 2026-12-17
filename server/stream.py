@@ -65,22 +65,60 @@ def send_file(handler, path, ctype=None, head=False, extra=None):
     handler.end_headers()
     if head or length <= 0:
         return None
+    return _send(handler, path, [(start, length)], start, length, 206 if rng else 200)
+
+
+def send_parts(handler, path, parts, ctype, head=False, extra=None):
+    """Answers with parts put together: bytes as they are, or (place, length) read from the file at path. Returns the
+    same as send_file."""
+    length = sum(len(p) if isinstance(p, bytes) else p[1] for p in parts)
+    handler.send_response(200)
+    for k, v in {"Content-Type": ctype, "Content-Length": str(length), "Cache-Control": "no-store", **(extra or {})}.items():
+        handler.send_header(k, v)
+    handler.end_headers()
+    if head or not length:
+        return None
+    return _send(handler, path, parts, next((p[0] for p in parts if not isinstance(p, bytes)), 0), length, 200)
+
+
+def _chunks(path, parts):
+    """The parts' bytes, gathered into buffers of about CHUNK (a part can be a single frame)."""
+    buf = bytearray()
+    with open(path, "rb") as f:
+        for p in parts:
+            if isinstance(p, bytes):
+                buf += p
+                continue
+            f.seek(p[0])
+            left = p[1]
+            while left:
+                b = f.read(min(CHUNK, left))
+                if not b:  # the file is shorter than it said
+                    yield bytes(buf)
+                    return
+                left -= len(b)
+                buf += b
+                if len(buf) >= CHUNK:
+                    yield bytes(buf)
+                    buf.clear()
+    if buf:
+        yield bytes(buf)
+
+
+def _send(handler, path, parts, start, length, status):
     t0 = last = time.monotonic()
     t_wall = time.time()
     sent, gap, wmax, how = 0, 0.0, 0.0, "complete"
     try:
-        with open(path, "rb") as f:
-            f.seek(start)
-            while sent < length:
-                buf = f.read(min(CHUNK, length - sent))
-                if not buf:
-                    how = "short"
-                    break
-                w = time.monotonic()
-                handler.wfile.write(buf)  # blocks while the network (or the player) isn't taking more
-                sent += len(buf)
-                now = time.monotonic()
-                gap, wmax, last = max(gap, now - last), max(wmax, now - w), now
+        for buf in _chunks(path, parts):
+            w = time.monotonic()
+            handler.wfile.write(buf)  # blocks while the network (or the player) isn't taking more
+            sent += len(buf)
+            now = time.monotonic()
+            gap, wmax, last = max(gap, now - last), max(wmax, now - w), now
+        if sent < length:
+            how = "short"
+            handler.close_connection = True
     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
         handler.close_connection = True  # the player jumped elsewhere and dropped this one: normal
         how = "dropped"
@@ -89,6 +127,6 @@ def send_file(handler, path, ctype=None, head=False, extra=None):
     if how == "dropped":
         wmax = max(wmax, end - last)
     # max_gap: the longest time between two chunks going out (disk read + write); max_write: the longest one write
-    return {"t": round(t_wall, 3), "status": 206 if rng else 200, "start": start, "want": length, "sent": sent,
+    return {"t": round(t_wall, 3), "status": status, "start": start, "want": length, "sent": sent,
             "secs": round(secs, 3), "mbps": round(sent * 8 / secs / 1e6, 2) if secs > 0 else None,
             "max_gap": round(gap, 3), "max_write": round(wmax, 3), "end": how}

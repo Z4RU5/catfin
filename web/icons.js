@@ -22,6 +22,9 @@ window.icon = (() => {
     drive: ['', '<path d="M3.5 14.5L6 6.5a1.5 1.5 0 0 1 1.4-1h9.2a1.5 1.5 0 0 1 1.4 1l2.5 8"/><rect x="3.5" y="14" width="17" height="5.5" rx="1.6"/><path d="M16.5 16.8h.01"/>'],
     server: ['', '<rect x="4" y="4" width="16" height="7" rx="1.6"/><rect x="4" y="13" width="16" height="7" rx="1.6"/><path d="M8 7.5h.01M8 16.5h.01"/>'],
     trash: ['', '<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5"/>'],
+    // ready to watch: a play sign in a ring that is being drawn
+    ready: ['', '<path d="M12 3.5a8.5 8.5 0 1 1-7.36 4.25"/><path fill="currentColor" stroke="none" d="M10 8.7v6.6a.5.5 0 0 0 .76.43l5.2-3.3a.5.5 0 0 0 0-.86l-5.2-3.3a.5.5 0 0 0-.76.43z"/>'],
+    more: ['fill', '<circle cx="5.5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18.5" cy="12" r="1.7"/>'],
     x: ['', '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>'],
     star: ['fill', '<path d="M12 3.6l2.5 5.3 5.8.7-4.3 4 1.1 5.7L12 16.5l-5.1 2.8L8 13.6l-4.3-4 5.8-.7z"/>'],
     home: ['', '<path d="M4 10.5L12 4l8 6.5V20h-5.5v-5.5h-5V20H4z"/>'],
@@ -32,6 +35,7 @@ window.icon = (() => {
     // 10 s back and forward: a circle with the arrowhead at the top and the 10 inside
     replay10: ['', '<path d="M12 5a8 8 0 1 1-6.93 4M14 3l-2 2 2 2"/>' + TEN],
     forward10: ['', '<path d="M12 5a8 8 0 1 0 6.93 4M10 3l2 2-2 2"/>' + TEN],
+    cast: ['', '<path d="M3.5 8V6.5A1.5 1.5 0 0 1 5 5h14a1.5 1.5 0 0 1 1.5 1.5v11A1.5 1.5 0 0 1 19 19h-5"/><path d="M3.5 11.5A7.5 7.5 0 0 1 11 19M3.5 15.2A3.8 3.8 0 0 1 7.3 19M3.5 19h.01"/>'],
     pip: ['', '<rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11.5" width="6.5" height="5" rx="1" class="f"/>'],
   };
   return function icon(name, cls = '') {

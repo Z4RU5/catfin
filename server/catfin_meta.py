@@ -49,12 +49,36 @@ def log(*a):
 
 
 # ---------- the network
+# These sites are free and open: ask little, and when one says "too many" leave it alone for a good while. The rest is
+# kept in the database, so a new run (or a restart) keeps to it as well.
+GAP = {"query.wikidata.org": 600}    # seconds between two questions (there is one for all new films together)
+REST, REST_MAX = 30 * 60, 24 * 3600  # after a refusal; doubled each time in a row
 _last = [0.0]
 
 
+Resting = segments.Resting
+
+
+def rest(host, e):
+    n = int(db.get_meta("rest_count:" + host) or 0) + 1
+    asked = (e.headers.get("Retry-After") or "") if e.headers else ""
+    pause = min(REST_MAX, max(REST * 2 ** (n - 1), int(asked) if asked.isdigit() else 0))
+    db.set_meta("rest_count:" + host, n)
+    db.set_meta("rest_until:" + host, time.time() + pause)
+    raise Resting("%s asked for fewer requests: left alone for %d min" % (host, pause / 60)) from e
+
+
 def get(url, binary=False, tries=3):
+    host = urllib.parse.urlsplit(url).hostname
+    if time.time() < float(db.get_meta("rest_until:" + host) or 0):
+        raise Resting(host + " is still being left alone")
+    if host in GAP:
+        if time.time() - float(db.get_meta("asked_at:" + host) or 0) < GAP[host]:
+            raise Resting(host + " was asked a moment ago")
+        db.set_meta("asked_at:" + host, time.time())
+        tries = 1
     for i in range(tries):
-        wait = 0.35 - (time.time() - _last[0])  # TVmaze allows 20 calls in 10 s: stay well under
+        wait = 0.6 - (time.time() - _last[0])  # TVmaze allows 20 calls in 10 s: stay well under
         if wait > 0:
             time.sleep(wait)
         _last[0] = time.time()
@@ -62,13 +86,14 @@ def get(url, binary=False, tries=3):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 body = r.read()
+            if db.get_meta("rest_count:" + host) not in (None, "0"):
+                db.set_meta("rest_count:" + host, 0)
             return body if binary else json.loads(body)
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return None
-            if e.code == 429 and i + 1 < tries:
-                time.sleep(5)
-                continue
+            if e.code == 429:
+                rest(host, e)
             raise
         except (urllib.error.URLError, TimeoutError):
             if i + 1 == tries:
@@ -279,33 +304,37 @@ def imdb_lookup(title, year):
     return films[0] if films else None
 
 
-def wikidata(imdb):
-    query = """SELECT ?article ?rt ?genreLabel ?dur WHERE {
-      ?item wdt:P345 "%s".
+def wikidata(imdbs):
+    """{IMDb id: its Wikipedia article, Rotten Tomatoes score, genres and length}, with one question for all of them."""
+    query = """SELECT ?imdb ?article ?rt ?genreLabel ?dur WHERE {
+      VALUES ?imdb { %s } ?item wdt:P345 ?imdb.
       OPTIONAL { ?article schema:about ?item; schema:isPartOf <https://en.wikipedia.org/>. }
       OPTIONAL { ?item p:P444 ?s. ?s ps:P444 ?rt; pq:P447 wd:%s. }
       OPTIONAL { ?item wdt:P136 ?genre. }
       OPTIONAL { ?item wdt:P2047 ?dur. }
-      SERVICE wikibase:label { bd:serviceParam wikibase:language "en". } }""" % (imdb, RT)
+      SERVICE wikibase:label { bd:serviceParam wikibase:language "en". } }""" % (" ".join('"%s"' % i for i in imdbs), RT)
     r = get("https://query.wikidata.org/sparql?format=json&query=" + urllib.parse.quote(query)) or {}
-    rows = (r.get("results") or {}).get("bindings", [])
-    out = {"article": None, "rt": None, "genres": [], "runtime": None}
-    for b in rows:
+    all_ = {i: {"article": None, "rt": None, "genres": [], "runtime": None} for i in imdbs}
+    for b in (r.get("results") or {}).get("bindings", []):
+        out = all_.get((b.get("imdb") or {}).get("value"))
+        if out is None:
+            continue
         if b.get("article"):
             out["article"] = b["article"]["value"]
         v = (b.get("rt") or {}).get("value", "")
         if v.endswith("%"):
             out["rt"] = v
         g = (b.get("genreLabel") or {}).get("value")
-        if g and not re.match(r"^Q\d+$", g) and g not in out["genres"]:
-            out["genres"].append(g)
+        if g and not re.match(r"^Q\d+$", g):
+            g = re.sub(r" film$", "", g).capitalize()
+            if g not in out["genres"] and len(out["genres"]) < 4:
+                out["genres"].append(g)
         if b.get("dur"):
             try:
                 out["runtime"] = int(float(b["dur"]["value"]))
             except ValueError:
                 pass
-    out["genres"] = [re.sub(r" film$", "", g).capitalize() for g in out["genres"]][:4]
-    return out
+    return all_
 
 
 def fetch_film(film):
@@ -323,15 +352,35 @@ def fetch_film(film):
         # Amazon's image server makes any size: ask for the poster's width
         img = re.sub(r"\._V1_.*(\.\w+)$", r"._V1_SX%d\1" % SIZES["poster"], img)
         m["poster"] = save_picture(get(img, binary=True), film["id"], "poster")
-    w = wikidata(hit["id"])
-    m.update({"rt": w["rt"], "genres": w["genres"], "runtime": w["runtime"]})
-    if w["article"]:
-        page = urllib.parse.unquote(w["article"].rsplit("/", 1)[-1])
+    m["more"] = True  # the description, score and genres: film_details(), for all new films in one go
+    put_meta(film["id"], m)
+    log("film", film["title"], "->", hit.get("l"), hit["id"])
+
+
+def film_details():
+    """The rest of every film that has only its poster so far. When a site needs a pause, the next run goes on."""
+    films = [f for f in db.rows("SELECT * FROM items WHERE kind='film' AND missing=0 AND meta_json LIKE '%\"more\": true%'")][:40]
+    if not films:
+        return
+    found = wikidata([meta_of(f)["imdb"] for f in films])
+    for f in films:
+        m = meta_of(f)
+        w = found[m["imdb"]]
+        m.update({"rt": w["rt"], "genres": w["genres"], "runtime": w["runtime"], "article": w["article"]})
+        m["more"] = False
+        db.run("UPDATE items SET meta_json=? WHERE id=?", (json.dumps(m), f["id"]))
+    log("details for", len(films), "films")
+
+
+def film_stories():
+    for f in db.rows("SELECT * FROM items WHERE kind='film' AND missing=0 AND meta_json LIKE '%\"article\": \"http%'"):
+        m = meta_of(f)
+        page = urllib.parse.unquote(m["article"].rsplit("/", 1)[-1])
         s = get("https://en.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(page, safe=""))
         if s:
             m["summary"] = s.get("extract")
-    put_meta(film["id"], m)
-    log("film", film["title"], "->", hit.get("l"), hit["id"])
+        m["article"] = None
+        db.run("UPDATE items SET meta_json=? WHERE id=?", (json.dumps(m), f["id"]))
 
 
 # ---------- backgrounds and stills from the videos themselves, where the internet had none
@@ -407,12 +456,13 @@ def run(data, force_ids=(), everything=False):
                 fetch_film(it)
         except Exception as e:  # noqa: BLE001 - one title must not stop the others
             log("failed:", it["title"], e)
-    episodes_of_known_shows()
     frames()
-    try:
-        segments.run(DATA, get)
-    except Exception as e:  # noqa: BLE001
-        log("intro and recap times failed:", e)
+    for what, job in (("details", film_details), ("descriptions", film_stories), ("episodes", episodes_of_known_shows),
+                      ("intro and recap times", lambda: segments.run(DATA, get))):
+        try:
+            job()
+        except Exception as e:  # noqa: BLE001 - one part must not stop the others
+            log(what, "failed:" if not isinstance(e, Resting) else "later:", e)
     try:
         ratings(force=everything or bool(force_ids))
     except Exception as e:  # noqa: BLE001

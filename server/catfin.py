@@ -19,14 +19,16 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import cast  # noqa: E402
 import convert  # noqa: E402
 import db  # noqa: E402
 import drive  # noqa: E402
+import fmp4  # noqa: E402
 import keep  # noqa: E402
 import library  # noqa: E402
 import logs  # noqa: E402
@@ -36,13 +38,13 @@ import stream  # noqa: E402
 
 WEB = os.path.join(os.path.dirname(HERE), "web")
 STATIC = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/app.css": "app.css",
-          "/player.js": "player.js", "/offline.js": "offline.js", "/icons.js": "icons.js", "/sw.js": "sw.js", "/manifest.webmanifest": "manifest.webmanifest",
+          "/player.js": "player.js", "/cast.js": "cast.js", "/stream.js": "stream.js", "/offline.js": "offline.js", "/icons.js": "icons.js", "/sw.js": "sw.js", "/manifest.webmanifest": "manifest.webmanifest",
           "/icons/icon.svg": "icons/icon.svg", "/icons/icon-192.png": "icons/icon-192.png",
           "/icons/icon-512.png": "icons/icon-512.png", "/icons/icon-maskable.png": "icons/icon-maskable.png"}
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".webmanifest": "application/manifest+json; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png"}
 SECURITY = {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cross-Origin-Resource-Policy": "same-origin"}
-CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; "
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; "
        "connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; "
        "form-action 'none'; frame-ancestors 'none'")
 ID = re.compile(r"^[0-9a-f]{16}$")
@@ -137,6 +139,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.api(drive.status(), head=head)
             if path == "/api/prefs":
                 return self.api(prefs(), head=head)
+            if path in ("/api/cast", "/api/cast/devices"):  # the Chromecast (catfin_cast.py): what plays there; which there are
+                return self.api(cast.ask({"do": "devices" if path.endswith("s") else "status"}), head=head)
             m = re.fullmatch(r"/api/(show|item)/([0-9a-f]{16})", path)
             if m:
                 view = (state.show_view if m.group(1) == "show" else state.item_view)(user, m.group(2))
@@ -172,18 +176,40 @@ class Handler(BaseHTTPRequestHandler):
         return full if os.path.commonpath([full, base]) == base and os.path.isfile(full) else None
 
     def media(self, fid, head):
+        fid, _, piece = fid.partition("/")  # <id>: the file; <id>/...: in pieces (fmp4.py)
         if not ID.match(fid):
             return self.send(404, "not found\n", "text/plain; charset=utf-8", head=head)
         f = db.row("SELECT play_path, mime, item_id FROM files WHERE id=? AND role='video'", (fid,))
         full = f and self.inside_data(f["play_path"] or "")
         if not full:
             return self.send(404, "not found\n", "text/plain; charset=utf-8", head=head)
+        if piece:
+            return self.pieces(fid, f["item_id"], full, piece, head)
         mime = stream.TYPES.get(os.path.splitext(full)[1].lower()) or f["mime"] or "video/mp4"
         if mime == "video/x-matroska":
             mime = "video/webm"  # Chrome plays Matroska with codecs it knows only when it's called WebM ("Try anyway")
         sent = stream.send_file(self, full, mime, head, SECURITY)
         if sent:  # the media log (logs.py): how fast this response went out, for catfin_stalls.py
             logs.append(CONF["data"], "media.jsonl", {**sent, "file": fid, "item": f["item_id"], "peer": self.peer()})
+
+    def pieces(self, fid, iid, full, name, head):
+        """The same video in short pieces, for the player's own buffer (web/stream.js). 404 when this file can't be cut
+        (the player then takes it whole), 409 when it has changed since the player got the list."""
+        m = re.fullmatch(r"index\.json|init\.mp4|(\d{1,6})\.m4s", name)
+        if not m:
+            return self.send(404, "not found\n", "text/plain; charset=utf-8", head=head)
+        try:
+            f = fmp4.open_file(full)
+            if name == "index.json":
+                return self.api(f.index(), head=head)
+            if parse_qs(urlsplit(self.path).query).get("v") != [f.v]:
+                return self.api({"error": "the file has changed"}, 409, head)
+            parts = [f.init()] if name == "init.mp4" else f.piece(int(m.group(1)))
+        except (fmp4.Unsupported, IndexError) as e:
+            return self.api({"error": str(e)}, 404, head)
+        sent = stream.send_parts(self, full, parts, "video/mp4", head, SECURITY)
+        if sent and m.group(1):
+            logs.append(CONF["data"], "media.jsonl", {**sent, "file": fid, "item": iid, "peer": self.peer(), "piece": int(m.group(1))})
 
     def peer(self):
         """The device's Tailscale address, as tailscale serve passes it on (for the logs only, never for access)."""
@@ -246,6 +272,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/stall":  # the player waited for data while playing: kept for catfin_stalls.py
                 logs.append(CONF["data"], "stalls.jsonl", logs.stall_record(body, self.peer()))
                 return self.api({"ok": True})
+            if path == "/api/cast" and (iid is None or isinstance(iid, str) and ID.match(iid)):  # its remote control
+                return self.api(cast.ask({k: body.get(k) for k in ("do", "item", "device", "position", "level", "muted", "lang")}))
             if not isinstance(iid, str) or not ID.match(iid):
                 return self.api({"error": "bad item"}, 400)
             if season is not None and (not isinstance(season, int) or not 0 <= season < 1000):
@@ -335,7 +363,7 @@ SUBS = ("off",) + LANGUAGES     # Settings ▸ Subtitles
 
 
 def prefs():
-    """The choices in Settings, shared by every device, and what the app calls the server ("Get onto <name>")."""
+    """The choices in Settings, shared by every device, and what the app calls the server."""
     ahead, after = keep.settings()
     return {"audio": db.get_meta("pref_audio") or "eng", "subs": db.get_meta("pref_subs") or "off",
             "keep_ahead": ahead, "keep_after": after, "server_name": CONF.get("server_name") or "the server"}
@@ -393,6 +421,9 @@ def main(argv=None):
     library.scan_in_background(CONF["data"])
     if CONF["owner_login"] or CONF["dev"]:
         keep.start(CONF["data"], "dev" if CONF["dev"] else CONF["owner_login"].lower())
+    if CONF["dev"]:  # on the server the cast agent is a service of its own
+        import catfin_cast
+        cast.LOCAL = catfin_cast.Agent(CONF["data"], "dev").handle
     server = ThreadingHTTPServer(("127.0.0.1", int(CONF["port"])), Handler)
     server.daemon_threads = True
     print("catfin %s listening on 127.0.0.1:%d, data %s%s" % (version(), server.server_address[1], CONF["data"],

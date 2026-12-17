@@ -231,6 +231,10 @@ def _episodes():
     return rows
 
 
+class Resting(Exception):
+    """A site asked for a pause that isn't over yet: nothing was sent (catfin_meta.get)."""
+
+
 def fetch_online(get, eps):
     now = time.time()
     for e in eps:
@@ -243,6 +247,9 @@ def fetch_online(get, eps):
             continue
         try:
             net = online(get, e["imdb"], e["season"], e["episode"], e["duration"])
+        except Resting as x:
+            log("intro times later:", x)
+            return
         except Exception as x:  # noqa: BLE001 - one episode must not stop the others
             log("intro times failed for", e["id"], x)
             continue

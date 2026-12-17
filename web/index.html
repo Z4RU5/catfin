@@ -12,6 +12,8 @@
 <link rel="stylesheet" href="/app.css">
 <script src="/icons.js" defer></script>
 <script src="/offline.js" defer></script>
+<script src="/cast.js" defer></script>
+<script src="/stream.js" defer></script>
 <script src="/player.js" defer></script>
 <script src="/app.js" defer></script>
 </head>
@@ -23,9 +25,11 @@
     <a href="#/drive">Drive</a>
     <a href="#/downloads">Downloads</a>
   </nav>
+  <button class="casttop" id="casttop" hidden></button>
   <a href="#/about" class="gear" aria-label="Settings" id="gear"></a>
 </header>
 <main id="view" aria-live="polite"></main>
+<div class="castbar" id="castbar" hidden></div>
 <nav class="tabs-bar" id="tabs"></nav>
 <div id="toast" class="toast" hidden></div>
 </body>
