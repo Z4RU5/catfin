@@ -14,7 +14,7 @@ window.Books = (() => {
   const esc = (s) => window.Catfin.esc(s);
   const clock = (s) => window.Catfin.clock(s);
   const view = document.getElementById('view');
-  const SAVE_EVERY = 15e3, BOOK_END = 90, UNDO = 180e3, AWAKE = 600e3, STEP = 300;
+  const SAVE_EVERY = 15e3, BOOK_END = 90, UNDO = 180e3, STEP = 300;
   const PAGE = Math.random().toString(36).slice(2, 8);
   const N = window.Native;   // in the Android app its own player does the playing, the timer and the saving (took(), below)
   const me = () => (N ? N.device : window.Catfin.device() + '#b' + PAGE);
@@ -22,8 +22,11 @@ window.Books = (() => {
   function load(key, or) { try { return JSON.parse(localStorage.getItem(key)) || or; } catch (_) { return or; } }
   function store(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (_) { /* this visit only */ } }
   // this device's way of listening (Settings, and the player's three dots): the speed, how far the two buttons jump, a step back after
-  // a pause, the last timer, the minutes it fades out over, whether play starts it over, whether play asks the next day, and how many minutes you usually stay awake
-  const set = Object.assign({ speed: 1, back: 15, fwd: 30, soft: true, sleep: 30, fade: 3, again: true, ask: true, awake: 10, shake: true }, load('catfin.books', {}));
+  // a pause (at most softSec seconds), the last timer, the minutes it fades out over, whether play starts it over (within againMin
+  // minutes), whether play asks the next day, how many minutes you usually stay awake, and how long after it stopped a shake still counts
+  const set = Object.assign({ speed: 1, back: 15, fwd: 30, soft: true, softSec: 30, sleep: 30, fade: 3, again: true, againMin: 10, ask: true, awake: 10, shake: true, shakeMin: 3 }, load('catfin.books', {}));
+  const OLD = N && N.version < 1030880;  // an app from before softSec, againMin and shakeMin: it only knows on and off
+  const awakeMs = () => (OLD ? 10 : set.againMin) * 60e3;  // play pressed this soon after the timer stopped: still awake
   function keep(patch) { Object.assign(set, patch); store('catfin.books', set); if (N) took(N.settings(set)); drawSettings(); }
 
   // ---------- the book that is open
@@ -147,11 +150,11 @@ window.Books = (() => {
     if (N) return took(N.play());
     const away = Date.now() - pausedAt;
     if (el.paused && set.soft && pausedAt && el.currentTime > 30) {  // (longer away, more to catch up on)
-      const step = away > 864e5 ? 30 : away > 36e5 ? 15 : away > 6e4 ? 5 : 0;
+      const step = away > 864e5 ? set.softSec : away > 36e5 ? set.softSec / 2 : away > 6e4 ? set.softSec / 6 : 0;
       if (step) el.currentTime = Math.max(0, el.currentTime - step);
     }
-    if (sleep && away > AWAKE) sleep = null;  // (paused by hand long ago: that evening is over)
-    if (set.again && dozed && dozed.id === b.id && Date.now() - dozed.at < AWAKE && !sleep) {  // still awake: the same timer once more
+    if (sleep && away > awakeMs()) sleep = null;  // (paused by hand long ago: that evening is over)
+    if (set.again && dozed && dozed.id === b.id && Date.now() - dozed.at < awakeMs() && !sleep) {  // still awake: the same timer once more
       el.currentTime = Math.max(dozed.from, el.currentTime - fadeOf(dozed.len) * set.speed / 3);  // (the end of the fade was too quiet to follow)
       setSleep(dozed.len);
       window.Catfin.toast('Sleep timer on again', 2500);
@@ -163,7 +166,7 @@ window.Books = (() => {
   }
   // play, pressed in the app: after a night on the timer it first asks where to go on (the lock screen just plays)
   function resume() {
-    const asks = set.ask && dozed && dozed.id === b.id && Date.now() - dozed.at >= AWAKE && now() - dozed.from > 60 && !(Math.abs(now() - dozed.stop) > 60);
+    const asks = set.ask && dozed && dozed.id === b.id && Date.now() - dozed.at >= awakeMs() && now() - dozed.from > 60 && !(Math.abs(now() - dozed.stop) > 60);
     if (asks) napSheet(); else start();
   }
   const toggle = () => (el.paused ? resume() : el.pause());
@@ -710,18 +713,21 @@ window.Books = (() => {
   }
 
   // ---------- the settings: one list, in Settings and in the player
+  // a switch with a number of its own: `on` is the key of the number
+  const own = (r, on, min, max, unit, word) => (OLD ? Object.assign(r, { s: 'Update the app to set your own time.' })
+    : Object.assign(r, { on, num: { min, max, unit: (n) => (n === 1 ? unit : unit + 's') }, word: (v) => word(window.Catfin.plural(v, unit)) }));
   const ROWS = [
     { key: 'back', t: 'Back button', num: { min: 1, max: 600, unit: (n) => (n === 1 ? 'second' : 'seconds') }, word: (v) => window.Catfin.plural(v, 'second') },
     { key: 'fwd', t: 'Forward button', num: { min: 1, max: 600, unit: (n) => (n === 1 ? 'second' : 'seconds') }, word: (v) => window.Catfin.plural(v, 'second') },
     { key: 'speed', t: 'Speed', word: (v) => v + '×', go: () => speedSheet() },
-    { key: 'soft', t: 'Step back after a pause', s: 'The longer the pause, the further: 5 to 30 seconds.' },
+    own({ key: 'soft', t: 'Step back after a pause', s: 'All of it after a day, half after an hour, a little after a minute.' }, 'softSec', 1, 300, 'second', (w) => 'Up to ' + w),
     { key: 'fade', g: 1, t: 'Gets quieter', s: 'Less and less over the last minutes.', num: { min: 1, max: 60, unit: (n) => (n === 1 ? 'minute' : 'minutes') }, word: (v) => window.Catfin.plural(v, 'minute') },
-    ...(N ? [{ key: 'shake', g: 1, t: 'Shake to start it over', s: 'Also with the screen off, and up to three minutes after it stopped.' }] : []),
-    { key: 'again', g: 1, t: 'Play starts it over', s: 'Within ten minutes of it stopping.' },
+    ...(N ? [own({ key: 'shake', g: 1, t: 'Shake to start it over', s: 'Also with the screen off, and this long after it stopped: ten minutes at most, then Android puts the app to sleep.' }, 'shakeMin', 1, 10, 'minute', (w) => w)] : []),
+    own({ key: 'again', g: 1, t: 'Play starts it over', s: 'When you press it this soon after the timer stopped.' }, 'againMin', 1, 240, 'minute', (w) => 'Within ' + w),
     { key: 'ask', g: 1, t: 'Ask where to go on', s: 'The next time you play.' },
     { key: 'awake', g: 1, t: 'You fall asleep after', s: 'Counted from setting the timer: the first spot it offers.', num: { min: 1, max: 240, unit: (n) => (n === 1 ? 'minute' : 'minutes') }, word: (v) => window.Catfin.plural(v, 'minute') },
   ];
-  const rowsHtml = (g) => ROWS.filter((r) => (r.g || 0) === g).map((r) => window.Catfin.setRow('data-bs="' + r.key + '"', r.t, r.s, r.word ? r.word(set[r.key]) : set[r.key])).join('');
+  const rowsHtml = (g) => ROWS.filter((r) => (r.g || 0) === g).map((r) => window.Catfin.setRow('data-bs="' + r.key + '"', r.t, r.s, !r.word ? set[r.key] : r.on && !set[r.key] ? 'Off' : r.word(set[r.on || r.key]))).join('');
   const settings = () => '<div class="sets bset" data-g="0">' + rowsHtml(0) + '</div><h2>Sleep timer</h2><div class="sets bset" data-g="1">' + rowsHtml(1) + '</div>';
   function drawSettings() { document.querySelectorAll('.bset').forEach((n) => { n.innerHTML = rowsHtml(Number(n.dataset.g)); }); }
   function wireSettings(root, close) {  // `close`: the sheet it sits in, put away before the next one opens
@@ -731,6 +737,7 @@ window.Books = (() => {
       if (!r.word) return keep({ [r.key]: !set[r.key] });
       if (close) await close();
       if (r.go) return r.go();
+      if (r.on) return window.Catfin.number(r.t, set[r.key] && set[r.on], Object.assign({ or: set[r.on] }, r.num), (v) => { keep(v ? { [r.key]: true, [r.on]: v } : { [r.key]: false }); paint(); }, r.s, [[false, 'Off']]);
       window.Catfin.number(r.t, set[r.key], r.num, (v) => { keep({ [r.key]: v }); paint(); }, r.s);
     }));
   }

@@ -25,6 +25,13 @@ class NightTest {
         assertEquals(0.02f, last, 0f)
     }
 
+    @Test fun theLongerAwayTheFurtherBack() {
+        assertEquals(0.0, Night.stepBack(30_000, 30.0), 0.0)
+        assertEquals(5.0, Night.stepBack(120_000, 30.0), 0.001)
+        assertEquals(30.0, Night.stepBack(7_200_000, 60.0), 0.001)
+        assertEquals(60.0, Night.stepBack(90_000_000, 60.0), 0.0)
+    }
+
     @Test fun chapters() {
         val starts = doubleArrayOf(0.0, 100.0, 250.0)
         assertEquals(0, Night.chapterAt(starts, 0.0))

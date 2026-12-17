@@ -21,11 +21,11 @@ object Night {
         return i
     }
 
-    /** How far play steps back after a pause: the longer away, the more to catch up on. */
-    fun stepBack(awayMs: Long): Double = when {
-        awayMs > 86_400_000 -> 30.0
-        awayMs > 3_600_000 -> 15.0
-        awayMs > 60_000 -> 5.0
+    /** How far play steps back after a pause: `most` seconds after a day, half after an hour, a sixth after a minute. */
+    fun stepBack(awayMs: Long, most: Double): Double = when {
+        awayMs > 86_400_000 -> most
+        awayMs > 3_600_000 -> most / 2
+        awayMs > 60_000 -> most / 6
         else -> 0.0
     }
 }

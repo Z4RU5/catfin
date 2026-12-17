@@ -68,8 +68,6 @@ class Dozed(val id: String, val from: Double, val at: Long, val minutes: Int, va
 @SuppressLint("UnsafeOptInUsageError")
 @androidx.annotation.OptIn(UnstableApi::class)
 object BookPlayer : Player.Listener, SensorEventListener {
-    private const val AWAKE = 600_000L      // play pressed this soon after the timer stopped: still awake, the same timer again
-    private const val LAST_CALL = 180_000L  // so long after it stopped a shake still brings the book back
     private const val BOOK_END = 90.0
 
     private lateinit var app: Context
@@ -126,6 +124,8 @@ object BookPlayer : Player.Listener, SensorEventListener {
 
     private fun minutesOf(key: String, or: Int) = set.optInt(key, or)
     private val speed get() = set.optDouble("speed", 1.0)
+    private val awake get() = minutesOf("againMin", 10) * 60_000L    // play pressed this soon after the timer stopped: still awake, the same timer again
+    private val lastCall get() = minutesOf("shakeMin", 3) * 60_000L  // so long after it stopped a shake still brings the book back (10 at most: then Android puts the app to sleep)
     fun step(key: String, or: Int) = set.optInt(key, or).toDouble()
 
     // ---------- opening, playing
@@ -183,11 +183,11 @@ object BookPlayer : Player.Listener, SensorEventListener {
         val away = now - pausedAt
         val d = dozed
         if (!exo.playWhenReady && set.optBoolean("soft", true) && pausedAt > 0 && position > 30) {
-            val step = Night.stepBack(away)
+            val step = Night.stepBack(away, step("softSec", 30))
             if (step > 0) go(position - step)
         }
-        if (sleep != null && away > AWAKE && !exo.playWhenReady) sleep = null  // (paused by hand long ago: that evening is over)
-        if (set.optBoolean("again", true) && d != null && d.stop != null && d.id == b.id && now - d.at < AWAKE && sleep == null) {
+        if (sleep != null && away > awake && !exo.playWhenReady) sleep = null  // (paused by hand long ago: that evening is over)
+        if (set.optBoolean("again", true) && d != null && d.stop != null && d.id == b.id && now - d.at < awake && sleep == null) {
             go(max(d.from, position - Night.fade(d.minutes, minutesOf("fade", 3)) * speed / 3))  // (the end of the fade was too quiet to follow)
             setSleep(d.minutes)
             note("again")
@@ -326,9 +326,10 @@ object BookPlayer : Player.Listener, SensorEventListener {
         doze(Dozed(b.id, s.from, System.currentTimeMillis(), s.minutes, position))
         exo.volume = 1f
         if (set.optBoolean("shake", true)) {
-            callUntil = SystemClock.elapsedRealtime() + LAST_CALL
-            lastCallLock.acquire(LAST_CALL)
-            main.postDelayed({ feel() }, LAST_CALL + 100)
+            val call = lastCall
+            callUntil = SystemClock.elapsedRealtime() + call
+            lastCallLock.acquire(call)
+            main.postDelayed({ feel() }, call + 100)
         }
         paused()
     }
