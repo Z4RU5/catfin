@@ -185,6 +185,30 @@ async function choose(title, rows, sub) {
   }, sub);
   if (go) go();
 }
+// A number of your own: − and +, or typed. `n`: { min, max, unit(value), or: where it starts when the value is one of
+// `extras` }; extras: what can be chosen instead of a number, [value, word] each. go(value) when one is chosen.
+async function number(title, value, n, go, sub, extras = []) {
+  const v = await sheet(title, (box, close) => {
+    box.innerHTML = '<div class="spd"><button class="btn" data-d="-1" aria-label="Less">−</button><label class="num"><input type="text" inputmode="numeric" maxlength="4" autocomplete="off" aria-label="' + esc(title) + '"><small></small></label><button class="btn" data-d="1" aria-label="More">+</button></div>' +
+      '<div class="sheet-btns"><button class="btn main" data-ok>Save</button></div>' +
+      (extras.length ? '<ul class="choices plain">' + extras.map(([x, word], i) => '<li><button data-i="' + i + '" class="' + (x === value ? 'on' : '') + '"><span>' + esc(word) + '</span>' + I('check') + '</button></li>').join('') + '</ul>' : '');
+    const field = box.querySelector('input');
+    const is = () => Math.max(n.min, Math.min(n.max, parseInt(field.value, 10) || n.min));
+    const unit = () => { box.querySelector('.num small').textContent = n.unit(is()); };
+    field.value = extras.some(([x]) => x === value) ? n.or : value;
+    unit();
+    field.addEventListener('focus', () => field.select());
+    field.addEventListener('input', () => { field.value = field.value.replace(/[^0-9]/g, ''); unit(); });
+    field.addEventListener('change', () => { field.value = is(); unit(); });  // (out of range: the nearest that goes)
+    field.addEventListener('keydown', (e) => { if (e.key === 'Enter') close(is()); });
+    box.addEventListener('click', (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      if (b.dataset.d) { field.value = is() + Number(b.dataset.d); field.value = is(); unit(); } else close(b.dataset.i ? extras[b.dataset.i][0] : is());
+    });
+  }, sub);
+  if (v !== null) go(v);
+}
 // A line in Settings: what it is, and its value (a tap opens the choices) or a switch. `attr` says which one it is.
 const setRow = (attr, t, s, val) => '<button class="switchrow" ' + attr + (typeof val === 'boolean' ? ' role="switch" aria-checked="' + val + '"' : '') + '><span class="grow"><b>' + esc(t) + '</b>' + (s ? '<small>' + esc(s) + '</small>' : '') + '</span>' +
   (typeof val === 'boolean' ? '<i class="switch"></i>' : '<span class="val">' + esc(val) + '</span>') + '</button>';
@@ -448,8 +472,8 @@ function renderShow(d) {
   });
   h += '<div class="page under">';
   // The next episodes ready without asking: they come by themselves, watched ones go again later (Settings)
-  const after = { now: 'Watched ones are cleared once you’ve finished them.', day: 'Watched ones are cleared a day later.', week: 'Watched ones are cleared a week later.', never: 'Watched ones stay.' }[d.keep.after];
-  if (!d.gone) h += '<button class="switchrow" role="switch" data-keep="' + id + '" aria-checked="' + !!d.keep_ready + '"><span class="grow"><b>Always have the next ' + d.keep.ahead + ' episodes ready</b>' +
+  const after = { now: 'Watched ones are cleared once you’ve finished them.', 1: 'Watched ones are cleared a day later.', never: 'Watched ones stay.' }[d.keep.after] || 'Watched ones are cleared ' + d.keep.after + ' days later.';
+  if (!d.gone) h += '<button class="switchrow" role="switch" data-keep="' + id + '" aria-checked="' + !!d.keep_ready + '"><span class="grow"><b>Always have the next ' + (d.keep.ahead > 1 ? d.keep.ahead + ' episodes' : 'episode') + ' ready</b>' +
     '<small>' + after + '</small></span><span class="switch"></span></button>';
   const on = picking && picking.show === id;
   // the seasons, and on the same line the way into Select mode (several episodes at once) and what a whole season can be
@@ -662,17 +686,21 @@ async function prefs(fresh = false) {
   if (!prefsCache || fresh) prefsCache = await get('/api/prefs');
   return prefsCache;
 }
-// the films' and series' settings, kept on the server: `of` is the list to choose from, the first that fits is shown
+// the films' and series' settings, kept on the server: `of` is a list to choose from, `num` a number of your own (number())
 const LANGS = Object.entries(LANG_NAMES);
 const PREFS = [
   { key: 'audio', t: 'Soundtrack', of: [...LANGS, ['orig', 'The file’s own']], sub: 'English when a file doesn’t have it. Episodes that are ready take a minute or two each to switch.' },
   { key: 'subs', t: 'Subtitles', of: [['off', 'Off'], ...LANGS], sub: 'Shown when an episode has them. Switching them in the player changes this too.' },
-  { key: 'keep_ahead', t: 'Next episodes ready', s: 'Only for series where you switched it on.', of: [2, 3, 5].map((n) => [n, String(n)]) },
-  { key: 'keep_after', t: 'Clear watched episodes', s: 'Of those series. Your place and ticks stay.', of: [['now', 'Right away'], ['day', 'After a day'], ['week', 'After a week'], ['never', 'Never']] },
+  { key: 'keep_ahead', t: 'Next episodes ready', s: 'Only for series where you switched it on.', num: { min: 1, max: 50, unit: (n) => (n === 1 ? 'episode' : 'episodes') }, word: String },
+  { key: 'keep_after', t: 'Clear watched episodes', s: 'Of those series. Your place and ticks stay.', num: { min: 1, max: 365, or: 1, unit: (n) => (n === 1 ? 'day later' : 'days later') }, extras: [['now', 'Right away'], ['never', 'Never']],
+    word: (v) => 'After ' + (v === 1 ? 'a day' : v + ' days') },
+  { key: 'still_watching', t: 'Ask if you’re still watching', s: 'When episodes go on by themselves and you touch nothing.', num: { min: 1, max: 50, or: 3, unit: (n) => (n === 1 ? 'episode' : 'episodes') }, extras: [[0, 'Never ask']],
+    word: (v) => 'After ' + plural(v, 'episode') },
 ];
-const prefRows = (p) => PREFS.map((r) => setRow('data-pref="' + r.key + '"', r.t, r.s, (r.of.find(([v]) => v === p[r.key]) || ['', ''])[1])).join('');
+const prefRows = (p) => PREFS.map((r) => setRow('data-pref="' + r.key + '"', r.t, r.s, ((r.of || r.extras || []).find(([v]) => v === p[r.key]) || ['', r.word ? r.word(p[r.key]) : ''])[1])).join('');
 function pickPref(key) {
   const r = PREFS.find((x) => x.key === key);
+  if (r.num) return number(r.t, prefsCache[key], r.num, (v) => setPref(key, v), r.s, r.extras);
   choose(r.t, r.of.map(([v, word]) => ({ t: word, on: prefsCache[key] === v, go: () => setPref(key, v) })), r.sub || r.s);
 }
 async function setPref(key, v) {
@@ -806,7 +834,7 @@ document.addEventListener('click', async (ev) => {
     keepBtn.setAttribute('aria-checked', on);
     keepBtn.disabled = true;
     return act(async () => [await post('/api/keep', { item: keepBtn.dataset.keep, on }), await prefs()], ([r, p]) => !r.on ? 'Off. What’s ready stays.'
-      : 'On.' + (r.queued ? ' ' + plural(r.queued, 'episode') + (driveOn ? ' getting ready now.' : ' get ready once the drive is plugged in.') : ' The next ' + p.keep_ahead + ' are ready.'));
+      : 'On.' + (r.queued ? ' ' + plural(r.queued, 'episode') + (driveOn ? ' getting ready now.' : ' get ready once the drive is plugged in.') : (p.keep_ahead > 1 ? ' The next ' + p.keep_ahead + ' are ready.' : ' The next one is ready.')));
   }
   const b = t('[data-get],[data-phone],[data-unphone]');
   if (!b) return;
@@ -898,7 +926,7 @@ window.Offline.onChange(() => {
 
 window.Catfin = { get, post, toast, hideToast, esc, clock, bytes, epLabel, device, route, NoNetwork, stillOf, minutes, ask,
   sheet, waitFor: (item) => { driveRate = item.drive_rate || 0; return waitFor(item.size); }, prefs, setPrefs: (p) => { prefsCache = p; }, host: () => HOST,
-  load, draw, layer, closeLayers, menu, choose, setRow, ring, stars, paint, plural, download, dropDownload, THIS };
+  load, draw, layer, closeLayers, menu, choose, number, setRow, ring, stars, paint, plural, download, dropDownload, THIS };
 // the server's name from its config (the last one known is used meanwhile, and offline)
 prefs().then((p) => {
   if (!p.server_name || p.server_name === HOST) return;

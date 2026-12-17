@@ -19,8 +19,8 @@ window.Player = (() => {
   let el = null, casting = false;  // the page's own <video>; is `video` the Chromecast instead
   let saveTimer = null, hideTimer = null, countdown = null;
   let ready = false, lastSaved = -1, dragging = false;
-  const UNATTENDED = 3;  // this many episodes started by themselves with nothing touched: the next one asks first
-  let unattended = 0;
+  let unattended = 0;  // episodes started by themselves with nothing touched
+  let askAfter = 3;    // after so many the next one asks first (Settings; 0: never)
   let fullByUs = false;  // full screen asked for only to turn the screen (see turn()); leaving it leaves the player
   // Several devices, one place: `base` is the server's time of the place this player last knew. A save made after
   // another device moved on is refused by the server, which sends the newer place back (adopt()). This page is
@@ -130,6 +130,7 @@ window.Player = (() => {
 
   async function open(id, view) {
     unattended = 0;
+    Catfin.prefs(true).then((p) => { askAfter = p.still_watching; }).catch(() => {});  // (as another device may have set it)
     document.body.classList.add('playing');
     const fresh = !root || !view.contains(root);
     if (fresh) build(view);
@@ -751,7 +752,7 @@ window.Player = (() => {
   // episode (the end brings it back).
   function nextCard(credits) {
     hideCard();
-    const ask = unattended >= UNATTENDED;  // fallen asleep? Then nothing more starts (or counts as watched) by itself
+    const ask = askAfter > 0 && unattended >= askAfter;  // fallen asleep? Then nothing more starts (or counts as watched) by itself
     const nb = item.next_brief || {};
     let left = 10;
     const card = document.createElement('div');

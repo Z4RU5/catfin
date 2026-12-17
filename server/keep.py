@@ -11,9 +11,8 @@ import time
 import db
 import drive
 
-AHEAD = (2, 3, 5)
-AFTER = {"now": 0, "day": 86400, "week": 7 * 86400, "never": None}
-DEFAULT_AHEAD, DEFAULT_AFTER = 3, "day"
+MOST_AHEAD, MOST_DAYS = 50, 365
+DEFAULT_AHEAD, DEFAULT_AFTER = 3, 1
 QUIET = 600        # seconds: an episode whose place was saved this recently is still being watched; it never goes
 WATCHED_AT = 0.90  # (as in state.py) a watched episode played again from before this share is being rewatched
 MIN_PLAYED = 30    # seconds: (as state.py's MIN_RESUME) less than this isn't playing it again
@@ -23,23 +22,31 @@ EVERY = 600        # seconds between rounds in the background
 
 
 def settings():
-    """(how many ahead, when watched ones go: 'now', 'day', 'week' or 'never')."""
+    """(how many ahead, when watched ones go: 'now', a number of days, or 'never')."""
     try:
         ahead = int(db.get_meta("keep_ahead") or DEFAULT_AHEAD)
     except ValueError:
         ahead = DEFAULT_AHEAD
-    after = db.get_meta("keep_after") or DEFAULT_AFTER
-    return (ahead if ahead in AHEAD else DEFAULT_AHEAD), (after if after in AFTER else DEFAULT_AFTER)
+    after = db.get_meta("keep_after") or ""
+    after = {"day": 1, "week": 7}.get(after, after)  # (as it was kept before any number could be set)
+    if after not in ("now", "never"):
+        try:
+            after = int(after)
+        except ValueError:
+            after = DEFAULT_AFTER
+    return ahead, after
 
 
 def set_settings(ahead=None, after=None):
     if ahead is not None:
-        if int(ahead) not in AHEAD:
-            raise ValueError("keep ready: 2, 3 or 5 ahead")
+        if not 1 <= int(ahead) <= MOST_AHEAD:
+            raise ValueError("keep ready: 1 to %d ahead" % MOST_AHEAD)
         db.set_meta("keep_ahead", int(ahead))
     if after is not None:
-        if after not in AFTER:
-            raise ValueError("keep ready: now, day, week or never")
+        if after not in ("now", "never"):
+            after = int(after)
+            if not 1 <= after <= MOST_DAYS:
+                raise ValueError("keep ready: now, never or 1 to %d days" % MOST_DAYS)
         db.set_meta("keep_after", after)
 
 
@@ -108,11 +115,12 @@ def tick(data, user, show_id):
                    (e, show_id, db.now()))
             queued += 1
     removed = 0
-    if AFTER[after] is not None:
+    if after != "never":
+        wait = 0 if after == "now" else after * 86400
         eps = _episodes(show_id)
         st, now = _states(user, eps), db.now()
         for e in eps:
-            if e not in nxt and drive.on_server(e) and _done_with(st.get(e), AFTER[after], now):
+            if e not in nxt and drive.on_server(e) and _done_with(st.get(e), wait, now):
                 removed += drive.remove(data, e)["removed"]
     for p in db.rows("SELECT item_id FROM keep_picks WHERE show_id=?", (show_id,)):
         if drive.where(p["item_id"]) not in ("queued", "copying", "failed"):

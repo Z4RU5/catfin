@@ -264,6 +264,13 @@ h2 { font-size: 17px; font-weight: 700; letter-spacing: -.01em; margin: 34px 0 1
 @keyframes up { from { transform: translateY(40px); opacity: 0; } }
 @keyframes fade { from { opacity: 0; } }
 
+/* ---------- settings: a number of your own */
+.num { display: grid; justify-items: center; gap: 2px; }
+.num input { width: 120px; height: 54px; padding: 0; text-align: center; font: inherit; font-size: 34px; font-weight: 750; font-variant-numeric: tabular-nums; letter-spacing: -.02em;
+  color: var(--text); background: #ffffff12; border: 1px solid var(--line); border-radius: 8px; }
+.num input:focus { outline: 2px solid #ffffff80; outline-offset: 0; }
+.num small { color: var(--dim); font-size: 13.5px; }
+
 /* ---------- settings: a list of choices */
 .choices { list-style: none; padding: 0; margin: 10px 0 0; border-radius: 12px; overflow: hidden; background: var(--s1); }
 .choices li + li { border-top: 1px solid var(--line); }

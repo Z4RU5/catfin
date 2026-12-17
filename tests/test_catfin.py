@@ -678,13 +678,22 @@ class KeepReady(unittest.TestCase):
         self.assertEqual(self.where()[2], "server")  # off: nothing is cleared any more
 
     def test_settings(self):
-        self.assertEqual(keep.settings(), (3, "day"))
+        self.assertEqual(keep.settings(), (3, 1))
+        db.set_meta("keep_after", "week")  # (as it was kept before)
+        self.assertEqual(keep.settings(), (3, 7))
+        keep.set_settings(4, 12)
+        self.assertEqual(keep.settings(), (4, 12))
         keep.set_settings(5, "never")
         self.assertEqual(keep.settings(), (5, "never"))
+        for bad in ((0, None), (51, None), (None, "soon"), (None, 0), (None, 366)):
+            with self.assertRaises(ValueError):
+                keep.set_settings(*bad)
+        self.assertEqual(state.still_watching(), 3)
+        for k in (0, 7):
+            state.set_still_watching(k)
+            self.assertEqual(state.still_watching(), k)
         with self.assertRaises(ValueError):
-            keep.set_settings(4)
-        with self.assertRaises(ValueError):
-            keep.set_settings(after="soon")
+            state.set_still_watching(-1)
         self.assertEqual(keep.set_on(self.data, "me", self.show, True)["queued"], 5)
         with self.assertRaises(KeyError):
             keep.set_on(self.data, "me", self.ep[0], True)  # a show only

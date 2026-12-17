@@ -373,12 +373,14 @@ def prefs():
     """The choices in Settings, shared by every device, and what the app calls the server."""
     ahead, after = keep.settings()
     return {"audio": db.get_meta("pref_audio") or "eng", "subs": db.get_meta("pref_subs") or "off",
-            "keep_ahead": ahead, "keep_after": after, "server_name": CONF.get("server_name") or "the server"}
+            "keep_ahead": ahead, "keep_after": after, "still_watching": state.still_watching(), "server_name": CONF.get("server_name") or "the server"}
 
 
 def set_prefs(body):
     out = {}
     keep.set_settings(body.get("keep_ahead"), body.get("keep_after"))  # (checked there; None leaves it)
+    if body.get("still_watching") is not None:
+        state.set_still_watching(body["still_watching"])
     a, s = body.get("audio"), body.get("subs")
     if a is not None:
         if a not in SOUND:

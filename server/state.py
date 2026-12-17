@@ -11,10 +11,24 @@ import keep
 import probe
 import segments
 
+STILL_WATCHING = 3    # episodes that start by themselves with nothing touched before the next one asks (Settings; 0: never)
 WATCHED_AT = 0.90     # this share of the duration counts as watched
 BOOK_END = 90         # an audiobook counts as finished this many seconds before its end (a tenth of one is hours)
 MIN_RESUME = 30       # seconds: less than this isn't worth resuming
 NEW_DAYS = 7          # this long after it arrived a title stands near the front of its row
+
+
+def still_watching():
+    try:
+        return int(db.get_meta("still_watching") or STILL_WATCHING)
+    except ValueError:
+        return STILL_WATCHING
+
+
+def set_still_watching(n):
+    if not 0 <= int(n) <= 50:
+        raise ValueError("still watching: after 1 to 50 episodes, or 0 for never")
+    db.set_meta("still_watching", str(int(n)))
 
 
 def place(user, iid):

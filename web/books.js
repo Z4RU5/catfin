@@ -660,7 +660,10 @@ window.Books = (() => {
       if (sleep.end === undefined) rows.push({ t: '10 minutes more', go: () => { if (N) return took(N.moreSleep(600)); sleep.left += 600; el.volume = 1; paint(); } });
     }
     rows.push({ t: 'At the end of this chapter', s: hm((c.end - now()) / set.speed), on: sleep && sleep.len === 'chapter', go: () => setSleep('chapter') });
-    [5, 10, 15, 30, 45, 60, 90].forEach((m) => rows.push({ t: window.Catfin.plural(m, 'minute'), s: m === set.sleep && !sleep ? 'As last time' : '', on: sleep && sleep.len === m, go: () => setSleep(m) }));
+    const mins = [5, 10, 15, 30, 45, 60, 90];
+    if (!mins.includes(set.sleep)) mins.push(set.sleep);  // (your own, last time)
+    rows.push({ t: 'Set your own time', go: () => window.Catfin.number('Sleep timer', set.sleep, { min: 1, max: 600, unit: (n) => (n === 1 ? 'minute' : 'minutes') }, setSleep) });
+    mins.sort((x, y) => x - y).forEach((m) => rows.push({ t: window.Catfin.plural(m, 'minute'), s: m === set.sleep && !sleep ? 'As last time' : '', on: sleep && sleep.len === m, go: () => setSleep(m) }));
     choose('Sleep timer', rows, sleep ? 'Stops in ' + clock(sleepLeft()) + '.' : 'Gets quieter at the end, then stops. Still awake? ' + (N && set.shake ? 'Shake the phone to start it over.' : 'Play or skip starts it over.'));
   }
   // about where you dozed off: so many minutes of listening after you set the timer; on a shorter timer, where you set it
@@ -677,7 +680,7 @@ window.Books = (() => {
   }
   function napSheet() {
     const { from } = dozed, off = dozedOff(), rows = [], back = (t) => ({ s: hm((now() - t) / set.speed) + ' back · ' + spot(t), go: () => goBackTo(t) });
-    if (off > from) rows.push({ t: set.awake + ' minutes after you set the timer', ...back(off) });
+    if (off > from) rows.push({ t: window.Catfin.plural(set.awake, 'minute') + ' after you set the timer', ...back(off) });
     rows.push({ t: 'Where you set the timer', ...back(from) });
     rows.push({ t: 'Where it stopped', s: spot(now()), go: () => { nap(null); start(); } });
     choose('Where do you want to go on?', rows, 'Last time the sleep timer was on.');
@@ -708,15 +711,15 @@ window.Books = (() => {
 
   // ---------- the settings: one list, in Settings and in the player
   const ROWS = [
-    { key: 'back', t: 'Back button', of: [10, 15, 30, 60], word: (v) => v + ' seconds' },
-    { key: 'fwd', t: 'Forward button', of: [10, 15, 30, 60], word: (v) => v + ' seconds' },
+    { key: 'back', t: 'Back button', num: { min: 1, max: 600, unit: (n) => (n === 1 ? 'second' : 'seconds') }, word: (v) => window.Catfin.plural(v, 'second') },
+    { key: 'fwd', t: 'Forward button', num: { min: 1, max: 600, unit: (n) => (n === 1 ? 'second' : 'seconds') }, word: (v) => window.Catfin.plural(v, 'second') },
     { key: 'speed', t: 'Speed', word: (v) => v + '×', go: () => speedSheet() },
     { key: 'soft', t: 'Step back after a pause', s: 'The longer the pause, the further: 5 to 30 seconds.' },
-    { key: 'fade', g: 1, t: 'Gets quieter', s: 'Less and less over the last minutes.', of: [1, 2, 3, 5, 10], word: (v) => window.Catfin.plural(v, 'minute') },
+    { key: 'fade', g: 1, t: 'Gets quieter', s: 'Less and less over the last minutes.', num: { min: 1, max: 60, unit: (n) => (n === 1 ? 'minute' : 'minutes') }, word: (v) => window.Catfin.plural(v, 'minute') },
     ...(N ? [{ key: 'shake', g: 1, t: 'Shake to start it over', s: 'Also with the screen off, and up to three minutes after it stopped.' }] : []),
     { key: 'again', g: 1, t: 'Play starts it over', s: 'Within ten minutes of it stopping.' },
     { key: 'ask', g: 1, t: 'Ask where to go on', s: 'The next time you play.' },
-    { key: 'awake', g: 1, t: 'You fall asleep after', s: 'Counted from setting the timer: the first spot it offers.', of: [5, 10, 15, 20, 30], word: (v) => v + ' minutes' },
+    { key: 'awake', g: 1, t: 'You fall asleep after', s: 'Counted from setting the timer: the first spot it offers.', num: { min: 1, max: 240, unit: (n) => (n === 1 ? 'minute' : 'minutes') }, word: (v) => window.Catfin.plural(v, 'minute') },
   ];
   const rowsHtml = (g) => ROWS.filter((r) => (r.g || 0) === g).map((r) => window.Catfin.setRow('data-bs="' + r.key + '"', r.t, r.s, r.word ? r.word(set[r.key]) : set[r.key])).join('');
   const settings = () => '<div class="sets bset" data-g="0">' + rowsHtml(0) + '</div><h2>Sleep timer</h2><div class="sets bset" data-g="1">' + rowsHtml(1) + '</div>';
@@ -728,7 +731,7 @@ window.Books = (() => {
       if (!r.word) return keep({ [r.key]: !set[r.key] });
       if (close) await close();
       if (r.go) return r.go();
-      choose(r.t, r.of.map((v) => ({ t: r.word(v), on: set[r.key] === v, go: () => { keep({ [r.key]: v }); paint(); } })), r.s);
+      window.Catfin.number(r.t, set[r.key], r.num, (v) => { keep({ [r.key]: v }); paint(); }, r.s);
     }));
   }
   function addMark() {

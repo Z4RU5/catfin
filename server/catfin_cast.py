@@ -41,7 +41,6 @@ DEVICE = "Chromecast"  # how its saves are marked (state.device)
 SAVE_EVERY, ASK_EVERY, PING_EVERY = 10, 5, 5
 SILENT = 20           # seconds without a word from the device: the connection is dead
 START_WITHIN = 45     # seconds for the player to start, or a video to begin
-UNATTENDED = 3        # this many episodes went on by themselves, nothing touched: the next one waits, paused
 LOST_FOR = 60         # seconds to keep looking for a device that dropped off
 NEWER = ("ultra", "google tv", "android tv", "shield", "streamer")  # models that also play HEVC, VP9 and 10-bit video
 TEXT_STYLE = {"backgroundColor": "#00000000", "foregroundColor": "#FFFFFFFF", "edgeType": "OUTLINE", "edgeColor": "#000000FF",
@@ -508,7 +507,8 @@ class Session(threading.Thread):
         if not nxt:
             return self.end()
         # nobody has touched it for some episodes: the next one waits for a press on play, as the player asks
-        wait = self.unattended >= UNATTENDED
+        most = state.still_watching()
+        wait = 0 < most <= self.unattended
         self.unattended = 0 if wait else self.unattended + 1
         try:
             self.load(nxt, paused=wait)

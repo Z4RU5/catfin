@@ -49,6 +49,6 @@ window.icon = (() => {
     return '<svg class="i' + (kind ? ' ' + kind : '') + (cls ? ' ' + cls : '') + '" viewBox="0 0 24 24" aria-hidden="true">' + body + '</svg>';
   }
   // the audiobook player's two buttons: the 10 s circles with any number of seconds in them (-15, 30 ...)
-  icon.step = (s) => icon(s < 0 ? 'replay10' : 'forward10').replace('>10<', '>' + Math.abs(s) + '<');
+  icon.step = (s) => icon(s < 0 ? 'replay10' : 'forward10').replace('>10<', '>' + Math.abs(s) + '<').replace('"8.2"', Math.abs(s) > 99 ? '"6.2"' : '"8.2"');
   return icon;
 })();
