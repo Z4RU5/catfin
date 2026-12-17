@@ -205,6 +205,8 @@ const PREPARING = ['new', 'needs_convert', 'converting'];
 const THIS = { Phone: 'phone', 'VR headset': 'headset' }[device()] || 'computer';
 let driveRate = 0;                 // bytes a second the last copies from the drive managed (from the last answer)
 const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+// which seasons are here: "3 seasons", but a later one on its own by its number ("1 season" reads as the first)
+const seasonsHere = (list) => (list.length === 1 && list[0] !== 1 ? 'Season ' + list[0] : plural(list.length, 'season'));
 function waitFor(size) {           // how long getting this ready takes, "about 5 min"
   if (!size || !driveRate) return '';
   const m = Math.ceil(size / driveRate / 60) + 1;
@@ -315,7 +317,7 @@ async function home() {
     const away = kind === 'show' ? x.on_server === 0 : !playable(x);
     const coming = kind === 'show' ? x.busy : preparing(x);
     const meta = coming ? (coming.word || 'Getting ready') : away ? 'Not ready yet'
-      : kind === 'show' ? (x.watched === x.total ? 'Watched' : plural(x.seasons, 'season'))
+      : kind === 'show' ? (x.watched === x.total ? 'Watched' : seasonsHere(x.seasons))
         : [x.year || x.first_year, x.stereo ? '3D' : ''].filter(Boolean).join(' · ');
     const done = kind === 'show' ? x.total && x.watched === x.total : x.watched;
     return '<a class="card' + (away ? ' away' : '') + '" href="#/' + kind + '/' + x.id + '"><div class="img">' +
@@ -370,7 +372,7 @@ function renderShow(d) {
   const label = seasons.length > 1 ? 'season ' + sel : 'all episodes';
   const away = eps.filter(notReady);
   let h = hero(d, {
-    facts: facts(d, [plural(seasons.length, 'season'), d.network]),
+    facts: facts(d, [seasonsHere(seasons), d.network]),
     buttons: upEp ? mainButton(upEp, epLabel(upEp)) : '',
     after: '<div class="row-actions">' + stars(id, d.rating) + '</div>' + (upEp ? lineFor(upEp) : ''),
     fallback: upEp ? stillOf(upEp) : null,
@@ -383,7 +385,7 @@ function renderShow(d) {
   const on = picking && picking.show === id;
   // the seasons, and on the same line the way into Select mode (several episodes at once) and what a whole season can be
   h += '<div class="seasonbar"><div class="seasons" role="tablist">' + (seasons.length > 1
-    ? seasons.map((s) => '<button role="tab" data-season="' + s + '" class="' + (s === sel ? 'on' : '') + '">Season ' + s + '</button>').join('') : '<span class="on">Episodes</span>') + '</div>' +
+    ? seasons.map((s) => '<button role="tab" data-season="' + s + '" class="' + (s === sel ? 'on' : '') + '">Season ' + s + '</button>').join('') : '<span class="on">' + (sel === 1 ? 'Episodes' : 'Season ' + sel) + '</span>') + '</div>' +
     (on ? '<button class="act" data-pick-done>Done</button>'
       : '<button class="act" data-pick-start="' + id + '">Select</button><button class="iconbtn" data-season-menu aria-label="More for ' + label + '">' + I('more') + '</button>') + '</div>';
   h += '<div class="seasonline">' + (on

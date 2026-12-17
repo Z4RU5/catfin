@@ -237,7 +237,7 @@ def home(user):
         watched = sum(e["watched"] for e in eps)
         shows.append({**info(s), "id": s["id"], "kind": "show", "title": title_of(s), "watched": watched, "total": len(eps),
                       "on_server": sum(e["where"] == "server" for e in eps), "busy": any(e["where"] in ("copying", "queued") for e in eps),
-                      "seasons": len({e["season"] for e in eps}), "rating": rating(user, s["id"])})
+                      "seasons": sorted({e["season"] for e in eps}), "rating": rating(user, s["id"])})
         touched = [e for e in eps if e["updated_at"]]
         if not touched:
             continue

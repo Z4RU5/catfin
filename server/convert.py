@@ -162,7 +162,7 @@ def prepare(data, f):
         for tmp, final in outs:
             os.replace(tmp, final)
     made = [{"n": n, "lang": s.get("lang") or "und", "label": probe.language_name(s.get("lang"), s.get("title"))} for n, s in enumerate(embedded)]
-    made += _external_subs(data, f, len(embedded))
+    made = _external_subs(data, f, len(embedded)) + made  # a file put beside the video wins over the same language inside it
     if remuxing:
         if p:
             info["prepared_audio"] = probe.canon(p.get("lang"))  # what the copy on the server really holds
@@ -198,12 +198,13 @@ def subtitles(data, f):
     src = os.path.join(data, "library", f["rel_path"])
     out_dir = os.path.join(data, "converted")
     os.makedirs(out_dir, exist_ok=True)
-    made, n = [], 0
+    made, n, beside = [], 0, []
     jobs = [(src, "0:%d" % s["index"], s.get("lang") or "und", s.get("title")) for s in info.get("subs", []) if s.get("text")]
     for s in db.rows("SELECT rel_path FROM files WHERE item_id=? AND role='subtitle' ORDER BY rel_path", (f["item_id"],)):
         name = s["rel_path"].rsplit("/", 1)[-1]
         m = re.search(r"\.([a-z]{2,3})\.[a-z]{3}$", name, re.I)
-        jobs.append((os.path.join(data, "library", s["rel_path"]), "0:s:0", m.group(1).lower() if m else "und", None))
+        beside.append((os.path.join(data, "library", s["rel_path"]), "0:s:0", m.group(1).lower() if m else "und", None))
+    jobs = beside + jobs
     jobs.sort(key=lambda j: probe.rank(j[2]))  # the preferred languages first in the player's menu
     for path, stream, lang, title in jobs:
         final = os.path.join(out_dir, "%s.%d.vtt" % (f["id"], n))
