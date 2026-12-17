@@ -129,7 +129,7 @@ def _file_view(f):
             "vcodec": f["vcodec"], "acodec": "aac" if playing_converted and f["acodec"] not in ("aac", "mp3", "opus", "flac") else f["acodec"],
             "width": f["width"], "height": f["height"], "duration": f["duration"], "size": f["size"],
             "name": f["rel_path"].rsplit("/", 1)[-1], "audio": extra.get("audio", []),
-            "subtitles": [{"url": "/subs/%s/%d.vtt" % (f["id"], v["n"]), "lang": v.get("lang", "und"), "label": v.get("label") or v.get("lang", "und")} for v in vtts],
+            "subtitles": probe.own_labels([{"url": "/subs/%s/%d.vtt" % (f["id"], v["n"]), "lang": v.get("lang", "und"), "label": v.get("label") or v.get("lang", "und")} for v in vtts]),
             "external_subs": subs}
 
 

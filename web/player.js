@@ -1,7 +1,7 @@
 // Catfin's player: its own controls over one <video> that is reused from episode to episode.
 // Tap: show or hide the controls (a mouse click plays and pauses). Double tap on the left or right: 10 s back or
 // forward, and more taps add up, as on YouTube. Buttons: 10 s back and forward, 30 s ahead (intros), subtitles,
-// next episode, full screen; "Skip recap" / "Skip intro" while one plays. Keys: space/K, ←/→ or J/L (10 s), S (30 s), F, N, M, C.
+// next episode, full screen; "Skip recap" / "Skip intro" while one plays. Keys: space/K, ←/→ or J/L (10 s), S (30 s), up/down (sound), F, N, M, C.
 // Resumes by itself 5 s before where you were, saves the place every 5 s and at once on pause, seek and leaving,
 // marks watched at 90 % (the server decides) and at the end, and counts down 10 s to the next episode when the credits start (or at the end). When another
 // device has moved on meanwhile (this page was left open in the background), it carries on from there.
@@ -19,6 +19,8 @@ window.Player = (() => {
   let el = null, casting = false;  // the page's own <video>; is `video` the Chromecast instead
   let saveTimer = null, hideTimer = null, countdown = null;
   let ready = false, lastSaved = -1, dragging = false;
+  const UNATTENDED = 3;  // this many episodes started by themselves with nothing touched: the next one asks first
+  let unattended = 0;
   let fullByUs = false;  // full screen asked for only to turn the screen (see turn()); leaving it leaves the player
   // Several devices, one place: `base` is the server's time of the place this player last knew. A save made after
   // another device moved on is refused by the server, which sends the newer place back (adopt()). This page is
@@ -47,11 +49,12 @@ window.Player = (() => {
       '<div class="mid"><button class="pbtn" data-act="b10" aria-label="10 seconds back">' + I('replay10') + '</button>' +
       '<button class="pbtn play" data-act="play" aria-label="Play">' + I('play') + '</button>' +
       '<button class="pbtn" data-act="f10" aria-label="10 seconds forward">' + I('forward10') + '</button></div>' +
-      '<div class="foot"><div class="seek" role="slider" aria-label="Position" tabindex="0"><div class="track"><div class="buf"></div><div class="done"></div><div class="knob"></div></div><div class="tip"></div></div>' +
+      '<div class="foot"><div class="seek" role="slider" aria-label="Position" tabindex="0"><div class="track"><div class="buf"></div><div class="done"></div><div class="knob"></div></div><div class="tip"><img alt="" hidden><span></span></div></div>' +
       '<div class="times"><span class="cur">0:00</span><span class="rem"></span></div>' +
       '<div class="tools"><button class="pbtn skip30" data-act="b30" aria-label="30 seconds back">' + I('rewind') + '30 s</button>' +
       '<button class="pbtn skip30" data-act="f30" aria-label="30 seconds forward">30 s' + I('skip') + '</button><span class="gap"></span>' +
       '<button class="pbtn" data-act="mute" aria-label="Sound" hidden>' + I('volume') + '</button>' +
+      '<input class="loud" type="range" min="0" max="100" aria-label="Volume" hidden>' +
       '<button class="pbtn" data-act="cc" aria-label="Audio and subtitles" hidden>' + I('cc') + '</button>' +
       '<button class="pbtn" data-act="next" aria-label="Next episode" hidden>' + I('next') + '</button>' +
       '<button class="pbtn" data-act="fs" aria-label="' + (matchMedia('(pointer: coarse)').matches ? 'Turn the screen' : 'Full screen') + '">' +
@@ -65,11 +68,12 @@ window.Player = (() => {
     window.Cast.refresh().then(() => { if (root) root.querySelector('[data-act=cast]').hidden = !window.Cast.available(); });
     const vol = root.querySelector('.vol input');
     vol.addEventListener('input', () => window.Cast.setVolume(vol.value / 100));
-    if (!matchMedia('(pointer: coarse)').matches) root.querySelector('[data-act=mute]').hidden = false;
+    loudness();
+    root.addEventListener('pointerdown', () => { unattended = 0; }, true);
     root.addEventListener('click', onButton);
     root.addEventListener('pointerup', onSurface);
     root.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse') wake(); });
-    root.addEventListener('dblclick', (e) => { if (!touch && !e.target.closest('button, .seek')) fullscreen(); });  // (a double tap on a phone skips 10 s)
+    root.addEventListener('dblclick', (e) => { if (!touch && !e.target.closest('button, .seek, .loud')) fullscreen(); });  // (a double tap on a phone skips 10 s)
     seekBar(root.querySelector('.seek'));
     video.addEventListener('loadedmetadata', onMeta);
     video.addEventListener('timeupdate', paintTime);
@@ -85,7 +89,6 @@ window.Player = (() => {
     video.addEventListener('canplay', () => { root.querySelector('.spinner').hidden = true; });
     video.addEventListener('ended', onEnded);
     video.addEventListener('error', onError);
-    video.addEventListener('volumechange', () => { root.querySelector('[data-act=mute]').innerHTML = I(video.muted ? 'mute' : 'volume'); });
     document.addEventListener('fullscreenchange', () => {
       if (!root) return;
       if (!touch) root.querySelector('[data-act=fs]').innerHTML = I(document.fullscreenElement ? 'unfull' : 'full');
@@ -95,7 +98,38 @@ window.Player = (() => {
     });
   }
 
+  // The sound on a computer: a slider beside the button, and the arrows up and down; kept for the next video
+  // (a phone has its own buttons for it)
+  function loudness() {
+    if (matchMedia('(pointer: coarse)').matches) return;
+    const b = root.querySelector('.tools [data-act=mute]'), slider = root.querySelector('.loud');
+    b.hidden = slider.hidden = false;
+    const paint = () => {
+      const v = el.muted ? 0 : Math.round(el.volume * 100);
+      b.innerHTML = I(v ? 'volume' : 'mute');
+      slider.value = v;
+    };
+    try { const v = parseFloat(localStorage.getItem('catfin.volume')); if (v > 0 && v <= 1) el.volume = v; } catch (_) { /* no storage */ }
+    el.addEventListener('volumechange', paint);
+    slider.addEventListener('input', () => { setLoud(slider.value / 100); wake(); });
+    slider.addEventListener('change', () => slider.blur());  // (the keys are the player's again)
+    paint();
+  }
+  function setLoud(v) {
+    v = Math.max(0, Math.min(1, v));
+    el.muted = v < 0.01;
+    if (el.muted) return;  // (unmuting goes back to where it was)
+    el.volume = v;
+    try { localStorage.setItem('catfin.volume', v); } catch (_) { /* this video only */ }
+  }
+  function louder(by) {
+    if (!casting) return setLoud((el.muted ? 0 : el.volume) + by);
+    const t = window.Cast.session();
+    if (t && t.volume !== null) window.Cast.setVolume(Math.max(0, Math.min(1, t.volume + by)));
+  }
+
   async function open(id, view) {
+    unattended = 0;
     document.body.classList.add('playing');
     const fresh = !root || !view.contains(root);
     if (fresh) build(view);
@@ -240,7 +274,7 @@ window.Player = (() => {
   // ---------- the surface: taps and double taps
   let taps = 0, tapSide = 0, tapTimer = null, lastTap = 0;
   function onSurface(e) {
-    if (e.target.closest('button, .seek, .vol, .notice, .card-next, .menu')) return;
+    if (e.target.closest('button, .seek, .vol, .loud, .notice, .card-next, .menu')) return;
     if (e.pointerType === 'mouse') {  // a mouse: click plays or pauses (or closes an open panel), the controls follow the mouse
       if (e.button === 0 && !closeMenu() && video.getAttribute('src')) toggle();
       return;
@@ -344,7 +378,19 @@ window.Player = (() => {
 
   // ---------- the seek bar
   function seekBar(el) {
-    const tip = el.querySelector('.tip');
+    const tip = el.querySelector('.tip'), pic = tip.querySelector('img');
+    // The frame at that moment (one for every 10 s, the server makes it): one asked for at a time, the latest wanted next
+    let want = null, asked = null, of = null;
+    const ask = (sec) => {
+      const f = item && item.file;
+      if (of !== (f && f.id)) { of = f && f.id; pic.hidden = true; }  // (not the last episode's)
+      want = f ? '/thumb/' + f.id + '/' + Math.floor(sec / 10) * 10 + '.jpg' : null;
+      if (want && !asked) fetchPic();
+    };
+    const fetchPic = () => { if (pic.getAttribute('src') !== want) pic.src = asked = want; };
+    const came = (ok) => { pic.hidden = !ok; asked = null; if (want) fetchPic(); };
+    pic.addEventListener('load', () => came(true));
+    pic.addEventListener('error', () => { if (want === asked) want = null; came(false); });
     const at = (e) => {
       const r = el.getBoundingClientRect();
       return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
@@ -352,8 +398,10 @@ window.Player = (() => {
     const preview = (e) => {
       if (!video.duration) return;
       const f = at(e);
-      tip.textContent = Catfin.clock(f * video.duration);
-      tip.style.left = (f * 100) + '%';
+      ask(f * video.duration);
+      tip.querySelector('span').textContent = Catfin.clock(f * video.duration);
+      const w = el.clientWidth, half = tip.offsetWidth / 2;
+      tip.style.left = Math.max(half, Math.min(w - half, f * w)) + 'px';
       if (dragging) paintAt(f);
     };
     el.addEventListener('pointermove', preview);
@@ -440,17 +488,23 @@ window.Player = (() => {
   function showSubs(prefsSubs) {
     const tracks = [...video.textTracks];
     const own = item && item.file && item.file.tracks && item.file.tracks.pref ? item.file.tracks.pref.subs : null;
-    const tryCode = (code) => code && code !== 'off' && tracks.find((t) => sameLang(t.language, code));
+    const tryCode = (code) => {  // a language, or one of several in it: 'eng:English (SDH)' (as probe.pick_sub)
+      if (!code || code === 'off') return null;
+      const [lang] = code.split(':', 1), same = tracks.filter((t) => sameLang(t.language, lang));
+      return same.find((t) => t.label === code.slice(lang.length + 1)) || same[0];
+    };
     let t = null;
     if (own === 'off') t = null;
     else t = tryCode(own) || tryCode(prefsSubs);
     tracks.forEach((x) => { x.mode = x === t ? 'showing' : 'disabled'; });
     paintCc();
   }
-  function setCc(lang) {
-    [...video.textTracks].forEach((t) => { t.mode = lang !== null && t.language === lang ? 'showing' : 'disabled'; });
-    const code = lang === null ? 'off' : norm(lang);
-    if (casting) window.Cast.send('subs', { lang: lang === null ? null : code }).catch((e) => Catfin.toast(Catfin.esc(e.message)));
+  function setCc(track) {
+    const all = [...video.textTracks];
+    all.forEach((t) => { t.mode = t === track ? 'showing' : 'disabled'; });
+    const several = track && all.filter((t) => sameLang(t.language, track.language)).length > 1;
+    const code = track ? norm(track.language) + (several ? ':' + track.label : '') : 'off';
+    if (casting) window.Cast.send('subs', { lang: track ? code : null }).catch((e) => Catfin.toast(Catfin.esc(e.message)));
     try { localStorage.setItem('catfin.cc', code); } catch (_) { /* no storage */ }
     if (item && item.file && item.file.tracks) item.file.tracks.pref = Object.assign({}, item.file.tracks.pref, { subs: code });
     if (item && !local) Catfin.post('/api/tracks', { item: item.id, subs: code }).catch(() => {});
@@ -521,7 +575,7 @@ window.Player = (() => {
       const b = e.target.closest('[data-cc], [data-audio]');
       if (!b) return;
       if (b.dataset.audio) setAudio(b.dataset.audio);
-      else setCc(b.dataset.cc === '' ? null : subs[Number(b.dataset.cc)].language);
+      else setCc(b.dataset.cc === '' ? null : subs[Number(b.dataset.cc)]);
       closeMenu();
       wake();
     });
@@ -642,14 +696,14 @@ window.Player = (() => {
     const t = window.Cast.session();
     if (!root || !casting || !t) return;
     const busy = t.state === 'loading' || t.state === 'buffering';
-    const want = [busy, video.paused, t.muted, t.subs].join();
+    const want = [busy, video.paused, t.muted, t.subs, t.subs_label].join();
     if (want !== castPainted) {  // (only what changed: a button redrawn under a finger loses the tap)
       castPainted = want;
       paintPlay();
       root.querySelector('.spinner').hidden = !busy;
       root.querySelector('.castview p').textContent = (t.state === 'loading' ? 'Starting on ' : 'Playing on ') + t.device.name;
       root.querySelector('.vol [data-act=mute]').innerHTML = I(t.muted ? 'mute' : 'volume');
-      video.textTracks.forEach((x) => { x.mode = t.subs && sameLang(x.language, t.subs) ? 'showing' : 'disabled'; });
+      video.textTracks.forEach((x) => { x.mode = t.subs && sameLang(x.language, t.subs) && x.label === t.subs_label ? 'showing' : 'disabled'; });
       paintCc();
     }
     const v = root.querySelector('.vol input');
@@ -697,20 +751,22 @@ window.Player = (() => {
   // episode (the end brings it back).
   function nextCard(credits) {
     hideCard();
+    const ask = unattended >= UNATTENDED;  // fallen asleep? Then nothing more starts (or counts as watched) by itself
     const nb = item.next_brief || {};
     let left = 10;
     const card = document.createElement('div');
     card.className = 'card-next' + (credits ? ' credits' : '');
     const pic = Catfin.stillOf(nb);
-    card.innerHTML = (pic ? '<img src="' + Catfin.esc(pic) + '" alt="">' : '') + '<div class="c"><div class="k">Next in ' + left + ' s</div>' +
+    card.innerHTML = (pic ? '<img src="' + Catfin.esc(pic) + '" alt="">' : '') + '<div class="c"><div class="k">' + (ask ? 'Are you still watching?' : 'Next in ' + left + ' s') + '</div>' +
       '<div class="n">' + Catfin.esc(Catfin.epLabel(nb)) + (nb.episode_title ? ' · ' + Catfin.esc(nb.episode_title) : '') + '</div>' +
-      '<div class="btns"><button class="btn main" data-act="next">' + I('play') + 'Play now</button>' +
-      (credits ? '<button class="btn" data-act="credits">Watch credits</button>' : '<button class="btn" data-act="cancel">Cancel</button>') + '</div></div>';
+      '<div class="btns"><button class="btn main" data-act="next">' + I('play') + (ask ? 'Keep watching' : 'Play now') + '</button>' +
+      (ask ? '<button class="btn" data-act="back">Stop</button>' : credits ? '<button class="btn" data-act="credits">Watch credits</button>' : '<button class="btn" data-act="cancel">Cancel</button>') + '</div></div>';
     root.appendChild(card);
+    if (ask) return;
     countdown = setInterval(() => {
       if (credits && video.paused && !video.ended) return;
       left -= 1;
-      if (left <= 0) { clearCountdown(); next(); } else card.querySelector('.k').textContent = 'Next in ' + left + ' s';
+      if (left <= 0) { clearCountdown(); unattended += 1; next(); } else card.querySelector('.k').textContent = 'Next in ' + left + ' s';
     }, 1000);
   }
   let creditsOff = false;  // "Watch credits" was chosen for this episode
@@ -839,15 +895,17 @@ window.Player = (() => {
       });
       const h = { play: () => video.play(), pause: () => video.pause(), seekbackward: () => jump(-10, 0), seekforward: () => jump(10, 0),
         nexttrack: item.next ? () => next() : null };
-      for (const [k, fn] of Object.entries(h)) navigator.mediaSession.setActionHandler(k, fn);
+      for (const [k, fn] of Object.entries(h)) navigator.mediaSession.setActionHandler(k, fn && (() => { unattended = 0; fn(); }));
     } catch (_) { /* not every browser has every action */ }
   }
 
   document.addEventListener('keydown', (e) => {
     if (!root || !document.body.classList.contains('playing') || e.target.closest('input, textarea') || e.ctrlKey || e.metaKey || e.altKey) return;
+    unattended = 0;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     const map = { ' ': toggle, k: toggle, ArrowLeft: () => jump(-10, -1, 10), j: () => jump(-10, -1, 10), ArrowRight: () => jump(10, 1, 10),
-      l: () => jump(10, 1, 10), s: () => jump(30, 0), a: () => jump(-30, 0), f: fullscreen, n: next, m: () => { video.muted = !video.muted; }, c: ccMenu };
+      l: () => jump(10, 1, 10), s: () => jump(30, 0), a: () => jump(-30, 0), f: fullscreen, n: next, m: () => { video.muted = !video.muted; }, c: ccMenu,
+      ArrowUp: () => louder(0.05), ArrowDown: () => louder(-0.05) };
     if (k === 'Escape' && !document.fullscreenElement) { back(); return; }
     if (!map[k] || (k === ' ' && e.target.closest('button'))) return;
     e.preventDefault();

@@ -129,6 +129,17 @@ class SoundSetting(unittest.TestCase):
         self.assertEqual(convert.track_pref("e3"), {"audio": "rus", "subs": "fre"})  # one choice for the whole show
 
 
+class SeveralSubtitlesInALanguage(unittest.TestCase):
+    def test_one_of_them(self):
+        import probe
+        subs = probe.own_labels([{"lang": "eng", "label": x} for x in ("English", "English (SDH)", "English")] + [{"lang": "fre", "label": "French"}])
+        self.assertEqual([s["label"] for s in subs], ["English", "English (SDH)", "English 2", "French"])
+        for choice, n in (("eng", 0), ("en", 0), ("eng:English (SDH)", 1), ("eng:English 2", 2), ("eng:Commentary", 0), ("fre", 3)):
+            self.assertIs(probe.pick_sub(subs, choice), subs[n])
+        for choice in (None, "off", "ger", "ger:English"):
+            self.assertIsNone(probe.pick_sub(subs, choice))
+
+
 class Busy(unittest.TestCase):
     def test_a_write_waits_while_another_process_writes(self):
         """The converter must not give up with "database is locked" while the drive agent writes."""

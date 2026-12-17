@@ -284,8 +284,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.api({"error": "bad season"}, 400)
             if path == "/api/tracks":  # the player's Audio & subtitles choice, kept for the whole show or film
                 a, s = body.get("audio"), body.get("subs")
-                for v in (a, s):
-                    if v is not None and v != "off" and not re.fullmatch(r"[a-z]{2,3}|orig", str(v)):
+                for v, ok in ((a, r"[a-z]{2,3}|orig"), (s, r"[a-z]{2,3}(:[^\x00-\x1f]{1,200})?")):  # (subtitles: probe.pick_sub)
+                    if v is not None and v != "off" and not re.fullmatch(ok, str(v)):
                         return self.api({"error": "bad language"}, 400)
                 if a == "off":
                     return self.api({"error": "bad language"}, 400)

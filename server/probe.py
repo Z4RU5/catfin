@@ -42,6 +42,24 @@ def canon(lang):
     return _CANON.get(lang, lang)
 
 
+def own_labels(subs):
+    """The same subtitles [{lang, label, ...}], no two with the same label: the second "French" becomes "French 2"."""
+    seen = {}
+    for s in subs:
+        n = seen[s["label"]] = seen.get(s["label"], 0) + 1
+        if n > 1:
+            s["label"] += " %d" % n
+    return subs
+
+
+def pick_sub(subs, choice):
+    """The subtitles a choice means: a language ("eng"), or one of several in it by its label ("eng:English (SDH)").
+    Without that label here, the first in the language; None when there is none."""
+    lang, _, label = (choice or "").partition(":")
+    same = [s for s in subs if canon(s["lang"]) == canon(lang)] if lang and lang != "off" else []
+    return next((s for s in same if s["label"] == label), same[0] if same else None)
+
+
 def pick_by(audio, wanted):
     """From a file's soundtracks [{index, lang}, ...] (in file order), the first of the wanted languages it has, tried
     in order ('orig' = the file's first soundtrack); else its first."""

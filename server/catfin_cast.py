@@ -41,6 +41,7 @@ DEVICE = "Chromecast"  # how its saves are marked (state.device)
 SAVE_EVERY, ASK_EVERY, PING_EVERY = 10, 5, 5
 SILENT = 20           # seconds without a word from the device: the connection is dead
 START_WITHIN = 45     # seconds for the player to start, or a video to begin
+UNATTENDED = 3        # this many episodes went on by themselves, nothing touched: the next one waits, paused
 LOST_FOR = 60         # seconds to keep looking for a device that dropped off
 NEWER = ("ultra", "google tv", "android tv", "shield", "streamer")  # models that also play HEVC, VP9 and 10-bit video
 TEXT_STYLE = {"backgroundColor": "#00000000", "foregroundColor": "#FFFFFFFF", "edgeType": "OUTLINE", "edgeColor": "#000000FF",
@@ -97,7 +98,7 @@ def pick_subs(f, subs):
     if own == "off":
         return None
     for code in (own, db.get_meta("pref_subs")):
-        hit = code and code != "off" and next((s for s in subs if probe.canon(s["lang"]) == probe.canon(code)), None)
+        hit = probe.pick_sub(subs, code)
         if hit:
             return hit["id"]
     return None
@@ -194,7 +195,7 @@ class Session(threading.Thread):
         self.over, self.why = False, None
         self.channel = self.transport = self.app_session = None
         self.launched = False
-        self.asked = 0
+        self.asked = self.unattended = 0
         self.volume, self.muted = None, False
         self.v = None
         self.files = None
@@ -237,7 +238,8 @@ class Session(threading.Thread):
             on = next((s for s in v["subs"] if s["id"] == v["sub"]), None)
             return {"device": {"id": self.device["id"], "name": self.device["name"]}, "item": v["item"], "title": v["title"], "label": v["label"],
                     "state": self.phase, "position": round(self.position(), 2), "duration": v["duration"], "next": v["next"],
-                    "volume": self.volume, "muted": self.muted, "subs": on["lang"] if on else None}
+                    "volume": self.volume, "muted": self.muted, "subs": on["lang"] if on else None,
+                    "subs_label": on["label"] if on else None}
 
     # --- talking to it
     def _send(self, dest, ns, **body):
@@ -295,7 +297,7 @@ class Session(threading.Thread):
 
     def set_subs(self, lang):
         with self.lock:
-            hit = lang and next((s for s in self.v["subs"] if probe.canon(s["lang"]) == probe.canon(lang)), None)
+            hit = probe.pick_sub(self.v["subs"], lang)
             self.v["sub"] = hit["id"] if hit else None
             if self.media is not None:  # (still starting: the video is loaded with them, or they come right after)
                 self._media("EDIT_TRACKS_INFO", activeTrackIds=[hit["id"]] if hit else [], textTrackStyle=TEXT_STYLE)
@@ -493,6 +495,7 @@ class Session(threading.Thread):
         if self.phase in ("playing", "paused") and not self.started:
             self.started, self.saved_t = True, now
         if self.phase == "paused" and before != "paused":
+            self.unattended = 0
             self.save()
         want = [self.v["sub"]] if self.v["sub"] else []
         if first and st.get("activeTrackIds") is not None and list(st["activeTrackIds"]) != want:
@@ -504,8 +507,11 @@ class Session(threading.Thread):
         nxt = self.v["next"]
         if not nxt:
             return self.end()
+        # nobody has touched it for some episodes: the next one waits for a press on play, as the player asks
+        wait = self.unattended >= UNATTENDED
+        self.unattended = 0 if wait else self.unattended + 1
         try:
-            self.load(nxt)
+            self.load(nxt, paused=wait)
         except Refused as e:
             self.end("The next episode can’t follow: %s" % e)
 
@@ -565,6 +571,7 @@ class Agent:
                 elif do != "status":
                     if not s or s.over:
                         raise Refused("Nothing is playing on a Chromecast.")
+                    s.unattended = 0
                     {"play": s.play, "pause": s.pause, "next": s.next, "stop": s.end, "seek": lambda: s.seek(q.get("position")),
                      "volume": lambda: s.set_volume(q.get("level"), q.get("muted")), "subs": lambda: s.set_subs(q.get("lang"))}[do]()
             return self.status()

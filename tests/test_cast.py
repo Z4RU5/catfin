@@ -193,6 +193,16 @@ class Casting(unittest.TestCase):
         self.assertIn("hevc", self.agent.handle({"do": "status"})["ended"]["why"])
         self.assertEqual(self.place(2)["watched"], 1)
 
+    def test_the_next_episode_waits_when_nobody_is_there(self):
+        with mock.patch.object(catfin_cast, "UNATTENDED", 0):
+            self.start(position=0)
+            with self.tv.lock:
+                self.tv._at(599.9, "PLAYING")
+            self.assertTrue(wait(lambda: self.ask("status")["item"] == self.iid(2) and self.ask("status")["state"] == "paused"))
+            self.assertEqual(self.place(2)["watched"], 0)
+            self.ask("play")
+            self.assertTrue(wait(lambda: self.ask("status")["state"] == "playing"))
+
     def test_a_dropped_connection_is_picked_up_again(self):
         self.start()
         self.tv.drop()
