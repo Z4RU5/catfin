@@ -56,6 +56,12 @@ async function get(url) {
   if (!r.ok) throw new Error(r.status === 403 ? 'Not allowed: Catfin is for its owner, over Tailscale.' : 'Error ' + r.status);
   return r.json();
 }
+// The same for a page: an answer that comes after you have gone on to another page is not drawn over it
+async function load(url) {
+  const at = location.hash, r = await get(url);
+  if (location.hash !== at) throw new Error('left');
+  return r;
+}
 async function post(url, body, keepalive = false) {
   let r;
   try {
@@ -76,6 +82,41 @@ function toast(html, ms = 3500) {
 }
 function hideToast() { document.getElementById('toast').hidden = true; }
 
+// ---------- the back button closes what lies over the page (a sheet, the player's panel, Select mode) before it leaves it
+// Each such layer is a step of its own in the history, at the same address. layer(close) opens one: going back calls
+// close(). What it returns is for closing it any other way: it takes the step out again, and is done once that has
+// happened (only then may the next thing change the address or open another layer).
+const layers = [];
+let landing = null, landed = null;  // a step back of our own, on its way
+function stepOut() {
+  landing = new Promise((r) => { landed = r; });
+  history.back();
+  return landing;
+}
+function layer(close) {
+  const me = { close, pushed: false };
+  layers.push(me);
+  const push = () => { if (layers.includes(me)) { history.pushState({ layer: true }, ''); me.pushed = true; } };
+  if (landing) landing.then(push); else push();
+  me.leave = () => {
+    const i = layers.indexOf(me);
+    if (i < 0) return landing || Promise.resolve();
+    layers.splice(i, 1);
+    if (!me.pushed) return landing || Promise.resolve();
+    return landing ? landing.then(stepOut) : stepOut();
+  };
+  return me.leave;
+}
+async function closeLayers() {
+  while (layers.length) { const me = layers[layers.length - 1]; me.close(); await me.leave(); }
+  if (landing) await landing;
+}
+window.addEventListener('popstate', (e) => {
+  if (landed) { const done = landed; landed = landing = null; done(); }
+  else if (layers.length) layers.pop().close();
+  else if (e.state && e.state.layer) history.back();  // (the step of a layer that is long closed: nothing to see there)
+});
+
 // Catfin's own question box (the browser's confirm() looked foreign): a sheet from the bottom on a phone, a card on a
 // computer. ask({title, text, ok, danger}) resolves true or false; Escape or a tap outside is "no".
 function ask({ title, text, ok = 'OK', cancel = 'Cancel', danger = false }) {
@@ -85,12 +126,13 @@ function ask({ title, text, ok = 'OK', cancel = 'Cancel', danger = false }) {
     wrap.innerHTML = '<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-t"><h3 id="sheet-t">' + esc(title) + '</h3>' +
       (text ? '<p>' + esc(text) + '</p>' : '') + '<div class="sheet-btns"><button class="btn" data-a="no">' + esc(cancel) + '</button>' +
       '<button class="btn ' + (danger ? 'danger' : 'main') + '" data-a="yes">' + esc(ok) + '</button></div></div>';
-    const done = (v) => {
+    const hide = () => {
       document.removeEventListener('keydown', key, true);
       wrap.classList.add('out');
       setTimeout(() => wrap.remove(), 180);
-      resolve(v);
     };
+    const leave = layer(() => { hide(); resolve(false); });
+    const done = (v) => { hide(); leave().then(() => resolve(v)); };
     const key = (e) => { if (e.key === 'Escape') { e.stopPropagation(); done(false); } if (e.key === 'Enter') { e.stopPropagation(); done(true); } };
     wrap.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -104,19 +146,21 @@ function ask({ title, text, ok = 'OK', cancel = 'Cancel', danger = false }) {
   });
 }
 
-// The same box with something else in it: build(box, close) fills it. Resolves what close() was given, null when left.
+// The same box with something else in it: build(box, close) fills it. Resolves what close() was given, null when left;
+// close() itself is done once the next box may open.
 function sheet(title, build, sub = '') {
   return new Promise((resolve) => {
     const wrap = document.createElement('div');
     wrap.className = 'sheet-wrap';
     wrap.innerHTML = '<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-t"><h3 id="sheet-t">' + esc(title) + '</h3>' +
       (sub ? '<p>' + esc(sub) + '</p>' : '') + '<div class="sheet-box"></div></div>';
-    const close = (v) => {
+    const hide = () => {
       document.removeEventListener('keydown', key, true);
       wrap.classList.add('out');
       setTimeout(() => wrap.remove(), 180);
-      resolve(v);
     };
+    const leave = layer(() => { hide(); resolve(null); });
+    const close = (v) => { hide(); return leave().then(() => resolve(v)); };
     const key = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(null); } };
     document.addEventListener('keydown', key, true);
     wrap.addEventListener('click', (e) => { e.stopPropagation(); if (e.target === wrap) close(null); });
@@ -134,10 +178,13 @@ async function menu(title, rows, sub) {
   if (go) go();
 }
 // One out of a list, the chosen one ticked: rows of { t, s, on, go }
-const choose = (title, rows, sub) => sheet(title, (box, close) => {
-  box.innerHTML = '<ul class="choices plain">' + rows.map((r, i) => '<li><button data-i="' + i + '" class="' + (r.on ? 'on' : '') + '"><span>' + esc(r.t) + (r.s ? '<small>' + esc(r.s) + '</small>' : '') + '</span>' + I('check') + '</button></li>').join('') + '</ul>';
-  box.querySelectorAll('[data-i]').forEach((x) => x.addEventListener('click', () => { close(); rows[x.dataset.i].go(); }));
-}, sub);
+async function choose(title, rows, sub) {
+  const go = await sheet(title, (box, close) => {
+    box.innerHTML = '<ul class="choices plain">' + rows.map((r, i) => '<li><button data-i="' + i + '" class="' + (r.on ? 'on' : '') + '"><span>' + esc(r.t) + (r.s ? '<small>' + esc(r.s) + '</small>' : '') + '</span>' + I('check') + '</button></li>').join('') + '</ul>';
+    box.querySelectorAll('[data-i]').forEach((x) => x.addEventListener('click', () => close(rows[x.dataset.i].go)));
+  }, sub);
+  if (go) go();
+}
 // A line in Settings: what it is, and its value (a tap opens the choices) or a switch. `attr` says which one it is.
 const setRow = (attr, t, s, val) => '<button class="switchrow" ' + attr + (typeof val === 'boolean' ? ' role="switch" aria-checked="' + val + '"' : '') + '><span class="grow"><b>' + esc(t) + '</b>' + (s ? '<small>' + esc(s) + '</small>' : '') + '</span>' +
   (typeof val === 'boolean' ? '<i class="switch"></i>' : '<span class="val">' + esc(val) + '</span>') + '</button>';
@@ -260,10 +307,26 @@ function menuRows(e) {
   return rows;
 }
 function trouble(e) { return e.where === 'server' ? { unsupported: 'Can’t play yet', failed: 'Broken file' }[e.status] || '' : e.where === 'failed' ? 'Couldn’t copy it' : ''; }
+// Puts a page on the screen. Its look (the books' room has its own fonts and colours) changes together with its
+// content, never before; the same page drawn again keeps its rows where they were slid to. True: it was the same page.
+let drawn = null, dress = null;
+function draw(html) {
+  const hash = location.hash || '#/', same = drawn === hash, rows = same && rowsNow();
+  if (dress) { dress(); dress = null; }
+  view.innerHTML = html;
+  drawn = hash;
+  if (same) putRows(rows);
+  return same;
+}
+// how far each row is slid, by its heading
+const rowsNow = () => Object.fromEntries([...view.querySelectorAll('.shelf')].map((s) => [$('h2', s).textContent, $('.strip', s).scrollLeft]));
+function putRows(rows) {
+  view.querySelectorAll('.shelf').forEach((s) => { const x = rows[$('h2', s).textContent]; if (x !== undefined) $('.strip', s).scrollLeft = x; });
+}
 function errorView(e) {
-  document.body.classList.remove('listening');  // (the player that couldn't open hides the tabs: back they come)
   if (e instanceof NoNetwork && Object.keys(window.Offline.all()).length) return downloads(true);
-  view.innerHTML = '<div class="page"><p class="empty">' + esc(e instanceof NoNetwork ? 'No connection to ' + esc(HOST) + ', and nothing downloaded on this device.' : e.message || e) + '</p></div>';
+  draw('<div class="page"><p class="empty">' + esc(e instanceof NoNetwork ? 'No connection to ' + esc(HOST) + ', and nothing downloaded on this device.' : e.message || e) + '</p></div>');
+  document.body.classList.remove('listening');  // (the player that couldn't open hides the tabs: back they come)
 }
 
 // ---------- the big picture
@@ -279,7 +342,7 @@ function hero(x, opts) {
 
 // ---------- views
 async function home() {
-  const d = await get('/api/home');
+  const d = await load('/api/home');
   driveOn = d.drive.connected;
   let h = '';
   const hx = d.hero && d.hero.item;
@@ -312,7 +375,6 @@ async function home() {
     }
     h += '</div></section>';
   }
-  h += window.Books.homeStrip(d.listening);
   const posters = (list, kind) => list.map((x) => {
     const away = kind === 'show' ? x.on_server === 0 : !playable(x);
     const coming = kind === 'show' ? x.busy : preparing(x);
@@ -327,8 +389,8 @@ async function home() {
   }).join('');
   if (d.shows.length) h += '<section class="shelf"><h2>Series</h2><div class="strip">' + posters(d.shows, 'show') + '</div></section>';
   if (d.films.length) h += '<section class="shelf"><h2>Films</h2><div class="strip">' + posters(d.films, 'film') + '</div></section>';
-  if (!d.shows.length && !d.films.length && !d.listening.length) h += '<div class="page"><p class="empty">Nothing here yet. Plug the drive into ' + esc(HOST) + ', and what’s on it shows up here.</p></div>';
-  view.innerHTML = h;
+  if (!d.shows.length && !d.films.length) h += '<div class="page"><p class="empty">Nothing here yet. Plug the drive into ' + esc(HOST) + ', and what’s on it shows up here.</p></div>';
+  draw(h);
   paint(view);
 }
 
@@ -350,8 +412,14 @@ function driveNote(d) {
 let showSeason = {};
 let lastShow = null;               // the show page's data, so ticking episodes in Select mode needs no new fetch
 let picking = null;                // Select mode: { show: id, ids: Set of episode ids }
+let leavePick = null;
+function pick(show, ids) {
+  picking = { show, ids: new Set(ids) };
+  leavePick = layer(() => { picking = null; if (location.hash === '#/show/' + show) renderShow(lastShow); });
+  renderShow(lastShow);
+}
 async function show(id) {
-  lastShow = await get('/api/show/' + id);
+  lastShow = await load('/api/show/' + id);
   if (picking && picking.show !== id) picking = null;
   renderShow(lastShow);
 }
@@ -408,7 +476,7 @@ function renderShow(d) {
       '<div class="acts">' + (on ? '' : step(e) + '<span class="gap"></span>' + tick(e) + dots(e.id)) + '</div>' + (e.summary ? '<p class="sum">' + esc(e.summary) + '</p>' : '<span></span>') + '</li>';
   }
   h += '</ul></div>' + (on ? pickBar(d) : '');
-  view.innerHTML = h;
+  draw(h);
   paint(view);
   view.querySelectorAll('[data-season]').forEach((b) => b.addEventListener('click', () => { showSeason[id] = Number(b.dataset.season); renderShow(d); }));
   const strip = $('.seasons'), tab = $('.seasons .on');
@@ -468,7 +536,7 @@ let lastItem = null;               // the film or episode page's data, for its m
 
 // one episode on its own: a big still, the whole summary, everything that can be done with it
 async function episode(id) {
-  const e = lastItem = await get('/api/item/' + id);
+  const e = lastItem = await load('/api/item/' + id);
   if (e.kind !== 'episode') { location.hash = '#/film/' + id; return; }
   driveOn = e.drive_connected;
   driveRate = e.drive_rate || 0;
@@ -488,24 +556,24 @@ async function episode(id) {
     h += '<div class="neighbours">' + (e.prev ? '<a href="#/episode/' + e.prev + '"><span class="dim">Previous episode</span></a>' : '<span></span>') +
       (e.next ? '<a href="#/episode/' + e.next + '" class="nx"><span class="dim">Next</span>' + esc(nb ? epLabel(nb) + (nb.episode_title ? ' · ' + nb.episode_title : '') : '') + '</a>' : '') + '</div>';
   }
-  view.innerHTML = h + '</div>';
+  draw(h + '</div>');
   paint(view);
   watch('#/episode/' + id);
 }
 
 async function film(id) {
-  const d = lastItem = await get('/api/item/' + id);
+  const d = lastItem = await load('/api/item/' + id);
   driveOn = d.drive_connected;
   driveRate = d.drive_rate || 0;
   const resume = d.position > 30 && !d.watched;
   const fallback = d.file_id && d.duration ? '/thumb/' + d.file_id + '/' + Math.round(d.duration * 0.3 / 10) * 10 + '.jpg' : null;
-  view.innerHTML = hero(d, {
+  draw(hero(d, {
     facts: facts(d, [minutes(d.duration || (d.runtime && d.runtime * 60)), d.stereo ? '3D' : '', resume ? left(d) : '']),
     buttons: itemButtons(d),
     after: lineFor(d) + (resume ? bar(pct(d)) : '') + '<div class="row-actions">' + stars(id, d.rating) + '<span class="pair">' + tick(d) + dots(id) + '</span></div>' +
       (d.stereo ? '<p class="under-btn">3D side by side: both eyes for now; a VR mode for headsets comes later.</p>' : ''),
     fallback,
-  });
+  }));
   paint(view);
   watch('#/film/' + id);
 }
@@ -536,7 +604,7 @@ function watch(hash) {
 }
 
 async function driveView() {
-  const [d, s] = await Promise.all([get('/api/drive'), get('/api/status')]);
+  const [d, s] = await Promise.all([load('/api/drive'), load('/api/status')]);
   let h = '<div class="page"><h1>Drive</h1>' +
     '<p class="lead">Your whole collection is on the drive. To watch something, get it ready: ' + esc(HOST) + ' makes a copy that plays on all your devices, also when the drive is unplugged.</p>' +
     '<dl class="kv"><dt>The drive</dt><dd>' + (d.connected ? 'Plugged in. You can pull it whenever you like.' : 'Not plugged in' + (d.last_seen ? ' · last seen ' + new Date(d.last_seen * 1000).toLocaleString() : '')) + '</dd>' +
@@ -551,14 +619,15 @@ async function driveView() {
   } else {
     h += '<p class="empty">Nothing is getting ready right now.</p>';
   }
-  view.innerHTML = h + '</div>';
+  draw(h + '</div>');
   paint(view);
   poll('#/drive', driveView, 2000);
 }
 
 async function downloads(offline = false) {
   const list = Object.values(window.Offline.all()).sort((a, b) => (a.show ? a.show.title : a.title).localeCompare(b.show ? b.show.title : b.title) || (a.season - b.season) || (a.episode - b.episode));
-  const sp = await window.Offline.space().catch(() => ({}));
+  const at = location.hash, sp = await window.Offline.space().catch(() => ({}));
+  if (location.hash !== at) return;
   let h = '<div class="page"><h1>Downloads</h1>' + (offline ? '<div class="note">' + I('phone') + '<span class="grow"><b>Offline.</b> No connection to ' + esc(HOST) + ': here is what this device has.</span></div>' : '') +
     '<dl class="kv"><dt>On this device</dt><dd>' + bytes(sp.used || 0) + (sp.quota ? ' · room for about ' + bytes(Math.max(0, sp.quota - (sp.usage || 0))) + ' more' : '') + '</dd></dl>';
   if (!window.Offline.supported() && !offline) h += '<p class="setting-note">Downloads need the address to start with https:// (the installed app always does).</p>';
@@ -579,7 +648,7 @@ async function downloads(offline = false) {
     h += '<li><a class="grow" href="' + (d.state === 'done' ? (isBook ? '#/book/' : '#/play/') + d.id : '#/downloads') + '"><div class="t">' + esc(title) + '</div><div class="d">' + esc(sub) + '</div>' +
       (d.state === 'downloading' ? bar(p) : '') + '</a><button class="iconbtn" data-unphone="' + d.fid + '" aria-label="' + (d.state === 'downloading' ? 'Stop' : 'Delete') + '">' + I(d.state === 'downloading' ? 'x' : 'trash') + '</button></li>';
   }
-  view.innerHTML = h + '</ul></div>';
+  draw(h + '</ul></div>');
   paint(view);
 }
 
@@ -613,7 +682,7 @@ async function setPref(key, v) {
   } catch (e) { toast(esc(e instanceof NoNetwork ? 'No connection to ' + HOST + '.' : e.message || e)); }
 }
 async function about() {
-  const [s, p] = await Promise.all([get('/api/status'), prefs(true)]);
+  const [s, p] = await Promise.all([load('/api/status'), prefs(true)]);
   let h = '<div class="page"><h1>Settings</h1>' +
     '<h2>Films and series</h2><div class="sets" id="prefs">' + prefRows(p) + '</div>' +
     '<h2>Audiobooks <small>on this ' + THIS + '</small></h2>' + window.Books.settings() +
@@ -627,7 +696,7 @@ async function about() {
   if (s.problems.length) {
     h += '<h2>Files that can’t play</h2><ul class="list">' + s.problems.map((p) => '<li><span class="grow"><div class="t">' + esc(p.rel_path.split('/').pop()) + '</div><div class="d">' + esc(p.status) + (p.error ? ': ' + esc(p.error) : '') + '</div></span></li>').join('') + '</ul>';
   }
-  view.innerHTML = h + '<p class="credits">Pictures and descriptions: TVmaze, IMDb, Wikipedia and Wikidata. Ratings: IMDb, Rotten Tomatoes. Books: Audible.</p></div>';
+  draw(h + '<p class="credits">Pictures and descriptions: TVmaze, IMDb, Wikipedia and Wikidata. Ratings: IMDb, Rotten Tomatoes. Books: Audible.</p></div>');
   window.Books.wireSettings(view);
   if ($('#newapp')) $('#newapp').addEventListener('click', () => { window.Native.update(); toast('Fetching it… Android then asks to install it.', 5000); });
   $('#rescan').addEventListener('click', async () => { await post('/api/rescan', {}); toast('Looking…'); setTimeout(() => route(), 3000); });
@@ -674,8 +743,8 @@ document.addEventListener('click', async (ev) => {
   const pref = t('[data-pref]');
   if (pref) { pickPref(pref.dataset.pref); return; }
   // Select mode on a show page: tick episodes, then act on all of them from the bar at the bottom
-  if (t('[data-pick-start]')) { picking = { show: t('[data-pick-start]').dataset.pickStart, ids: new Set() }; return renderShow(lastShow); }
-  if (t('[data-pick-done]')) { picking = null; return renderShow(lastShow); }
+  if (t('[data-pick-start]')) return pick(t('[data-pick-start]').dataset.pickStart, []);
+  if (t('[data-pick-done]')) { picking = null; leavePick(); return renderShow(lastShow); }
   if (t('[data-pick-all]')) {
     const ids = t('[data-pick-all]').dataset.pickAll.split(',');
     const all = ids.every((i) => picking.ids.has(i));
@@ -708,6 +777,7 @@ document.addEventListener('click', async (ev) => {
       toast({ get: driveOn ? 'Getting ready. It carries on by itself.' : 'Gets ready once the drive is plugged in.', phone: 'Downloading to this ' + THIS + '; what isn’t ready yet follows by itself', remove: 'Done. They are still in your collection.', watched: 'Marked as watched' }[kind], 5000);
     } catch (e) { toast(esc(e instanceof NoNetwork ? 'No connection to ' + esc(HOST) + '.' : e.message || e)); }
     picking = null;
+    leavePick();
     return route();
   }
   const star = t('.stars button');
@@ -755,9 +825,8 @@ document.addEventListener('pointerdown', (ev) => {
   clearTimeout(holdTimer);
   holdTimer = setTimeout(() => {
     held = true;
-    picking = { show: lastShow.id, ids: new Set([row.dataset.ep]) };
     if (navigator.vibrate) navigator.vibrate(15);
-    renderShow(lastShow);
+    pick(lastShow.id, [row.dataset.ep]);
   }, 500);
 });
 document.addEventListener('pointermove', (ev) => {
@@ -779,13 +848,12 @@ function frame() {
 }
 const topBar = frame();
 
-async function route(fresh = false, restoreY = null) {
+async function route(fresh = false, place = null) {  // `place`: where the page was left ({ y, rows }), when going back to it
   const hash = location.hash || '#/';
   const [, page, id] = hash.split('/');
   const room = ['books', 'book', 'listen'].includes(page);
   const section = '#/' + (room ? 'books' : ['drive', 'downloads', 'about'].includes(page) ? page : '');
-  document.body.classList.toggle('listening', page === 'listen');
-  window.Books.moved(room);
+  dress = () => { document.body.classList.toggle('listening', page === 'listen'); window.Books.moved(room); };
   if (page === 'play') window.Books.pause();
   document.querySelectorAll('.top nav a, .tabs-bar a').forEach((a) => a.classList.toggle('on', a.getAttribute('href') === section));
   if (page !== 'play') { window.Player.stop(); document.body.classList.remove('playing'); hideToast(); }
@@ -794,7 +862,7 @@ async function route(fresh = false, restoreY = null) {
     else if (page === 'show') await show(id);
     else if (page === 'film') await film(id);
     else if (page === 'episode') await episode(id);
-    else if (page === 'play') await window.Player.open(id, view);
+    else if (page === 'play') { if (!$('.player', view)) draw(''); await window.Player.open(id, view); }
     else if (page === 'drive') await driveView();
     else if (page === 'downloads') await downloads(!navigator.onLine);
     else if (page === 'about') await about();
@@ -802,10 +870,12 @@ async function route(fresh = false, restoreY = null) {
     else if (page === 'book') await window.Books.bookPage(id);
     else if (page === 'listen') await window.Books.listen(id);
     else location.hash = '#/';
-  } catch (e) { errorView(e); }
-  if (page !== 'play' && restoreY != null) {
-    window.scrollTo(0, restoreY);
-    requestAnimationFrame(() => window.scrollTo(0, restoreY));  // once more after the layout has settled
+  } catch (e) { if ((location.hash || '#/') === hash) errorView(e); }
+  if ((location.hash || '#/') !== hash) return;  // gone on to another page meanwhile
+  if (page !== 'play' && place) {
+    putRows(place.rows);
+    window.scrollTo(0, place.y);
+    requestAnimationFrame(() => window.scrollTo(0, place.y));  // once more after the layout has settled
   } else if (page !== 'play' && fresh) window.scrollTo(0, 0);
   topBar();
   window.Offline.pickUp();  // anything waiting to download that the server has ready by now
@@ -826,7 +896,7 @@ window.Offline.onChange(() => {
 
 window.Catfin = { get, post, toast, hideToast, esc, clock, bytes, epLabel, device, route, NoNetwork, stillOf, minutes, ask,
   sheet, waitFor: (item) => { driveRate = item.drive_rate || 0; return waitFor(item.size); }, prefs, setPrefs: (p) => { prefsCache = p; }, host: () => HOST,
-  menu, choose, setRow, ring, stars, paint, plural, download, dropDownload, THIS };
+  load, draw, layer, closeLayers, menu, choose, setRow, ring, stars, paint, plural, download, dropDownload, THIS };
 // the server's name from its config (the last one known is used meanwhile, and offline)
 prefs().then((p) => {
   if (!p.server_name || p.server_name === HOST) return;
@@ -835,19 +905,21 @@ prefs().then((p) => {
   route();
 }).catch(() => {});
 
-// Coming back (from a video, an episode card, a show) lands where you had scrolled to; going somewhere new starts at
-// the top. "Back" = the page before this one in the trail of pages visited, however it was reached.
-const scrollAt = {};
+// Coming back (from a video, an episode card, a show) lands where you had scrolled to, every row where you had slid it;
+// going somewhere new starts at the top. "Back" = the page before this one in the trail of pages visited, however it was reached.
+if (history.scrollRestoration) history.scrollRestoration = 'manual';  // (the browser's own would move the page you are leaving)
+const places = {};                 // by address: { y, rows }
 const trail = [];
 let lastY = 0;
 window.addEventListener('scroll', () => { if (!document.body.classList.contains('playing')) lastY = window.scrollY; }, { passive: true });
 window.addEventListener('hashchange', (e) => {
   const from = new URL(e.oldURL).hash || '#/';
-  scrollAt[from] = lastY;
+  if (drawn === from) places[from] = { y: lastY, rows: rowsNow() };  // (not when it never got as far as the screen)
+  while (layers.length) layers.pop().close();
   const to = location.hash || '#/';
   const back = trail.length >= 2 && trail[trail.length - 2] === to;
   if (back) trail.pop(); else if (trail[trail.length - 1] !== to) trail.push(to);
-  route(!back, back ? scrollAt[to] : null);
+  route(!back, back ? places[to] : null);
 });
 // Catfin opened straight onto a deeper page (a video, a show): put Home underneath it, so the phone's back button
 // goes to Home instead of out of the app
@@ -862,7 +934,8 @@ window.addEventListener('hashchange', (e) => {
 })();
 // Leaving a page the way the back button would: a real step back when the trail has a page behind this one (the
 // show, Home ...); otherwise to `fallback`, in place of this page
-function goBack(fallback) {
+async function goBack(fallback) {
+  await closeLayers();
   if (trail.length >= 2) history.back();
   else location.replace(location.pathname + location.search + fallback);
 }

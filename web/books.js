@@ -392,9 +392,6 @@ window.Books = (() => {
     return rest ? rest.charAt(0).toUpperCase() + rest.slice(1) : t;
   }
   const shelf = (title, list, n) => '<section class="shelf bshelf"><h2>' + esc(title) + '</h2><div class="strip">' + list.map((x) => card(x, n)).join('') + '</div></section>';
-  function homeStrip(list) {
-    return list && list.length ? '<section class="shelf bshelf"><h2>Continue listening</h2><div class="strip">' + list.map((x) => card(x)).join('') + '</div></section>' : '';
-  }
   // the words under a book's line: which chapter, and how long still (at the speed you listen at)
   function whereLine(book) {
     const t = book.position, i = chapterAt(book, t), c = book.chapters[i];
@@ -419,7 +416,7 @@ window.Books = (() => {
   }
   async function page() {
     let d, offline = false;
-    try { d = await window.Catfin.get('/api/books'); } catch (e) {
+    try { d = await window.Catfin.load('/api/books'); } catch (e) {
       if (!(e instanceof window.Catfin.NoNetwork)) throw e;
       offline = true;
       const books = Object.values(window.Offline.all()).filter((x) => x.kind === 'book' && x.state === 'done').map(fromDownload);
@@ -441,17 +438,18 @@ window.Books = (() => {
     if (!d.series.length && !d.books.length) {
       h += '<div class="page under"><p class="empty">' + (offline ? 'No connection, and no book is downloaded to this ' + window.Catfin.THIS + '.' : 'No books yet. Put audiobooks (M4B, or a folder of MP3s) into Catfin’s books folder on ' + esc(window.Catfin.host()) + ', then tap “Look for new files” in Settings.') + '</p></div>';
     }
-    view.innerHTML = h + '<div class="page under">' + week(d) + '</div>';
+    const again = window.Catfin.draw(h + '<div class="page under">' + week(d) + '</div>');
     window.Catfin.paint(view);
     view.querySelectorAll('.days i').forEach((i) => { i.style.height = i.dataset.h + '%'; });
     if (top) fillSpine(view, top, top.position);
-    view.querySelectorAll('.bshelf .strip').forEach((s) => { const c = top && $('[href="#/book/' + top.id + '"]', s); if (c) s.scrollLeft = c.offsetLeft - 60; });  // (a long series: at the book you are in)
+    if (!again) view.querySelectorAll('.bshelf .strip').forEach((s) => { const c = top && $('[href="#/book/' + top.id + '"]', s); if (c) s.scrollLeft = c.offsetLeft - 60; });  // (a long series: at the book you are in)
   }
 
   // ---------- #/book/<id>
   let shown = null, picked, allChapters = false;
   async function bookPage(id) {
-    const r = await fetchBook(id);
+    const at = location.hash, r = await fetchBook(id);
+    if (location.hash !== at) return;
     if (r.book.kind !== 'book') { location.hash = '#/film/' + id; return; }
     if (!shown || shown.id !== id) { picked = undefined; allChapters = false; }
     shown = fresh(r.book);
@@ -489,7 +487,7 @@ window.Books = (() => {
     h += '</div>';
     const others = (x.others || []).filter((o) => o.id !== x.id);
     if (others.length) h += shelf('More of ' + x.series.name, others, true);
-    view.innerHTML = h;
+    window.Catfin.draw(h);
     window.Catfin.paint(view);
     fillLand(view, x, t, picked);
     mapLine();
@@ -548,14 +546,14 @@ window.Books = (() => {
     if (location.hash !== '#/listen/' + id) return;
     paintTint(b.tint);
     const btn = (what, inside, label, cls = '') => '<button class="' + (cls || 'pbtn') + '" data-l="' + what + '" aria-label="' + label + '">' + inside + '</button>';
-    view.innerHTML = '<div class="listen"><header>' + btn('close', I('down'), 'Close the player') + '<a href="#/book/' + id + '" class="lbook">' + esc(b.title) + '</a>' + btn('more', I('more'), 'More') + '</header>' +
+    window.Catfin.draw('<div class="listen"><header>' + btn('close', I('down'), 'Close the player') + '<a href="#/book/' + id + '" class="lbook">' + esc(b.title) + '</a>' + btn('more', I('more'), 'More') + '</header>' +
       '<div class="lart">' + cover(b, 'big') + '</div><div class="lmain">' +
       '<div class="lwhat"><span class="lnum"></span><h1></h1></div>' +
       '<div class="seek" data-seek><div class="track"><div class="done"></div><div class="knob"></div><div class="tip"></div></div></div><div class="times"><span class="t0"></span><span class="t1"></span></div>' +
       '<div class="lctl">' + btn('prev', I('prev'), 'Chapter back') + btn('back', '', 'Back') + btn('play', '', 'Play', 'pbtn lplay') + btn('fwd', '', 'Forward') + btn('next', I('next'), 'Next chapter') + '</div>' +
       '<div class="ltools">' + btn('speed', '<b></b><span>Speed</span>', 'Speed', 'ltool') + btn('sleep', I('moon') + '<span></span>', 'Sleep timer', 'ltool') + btn('mark', I('bookmark') + '<span>Bookmark</span>', 'Bookmark this moment', 'ltool') + btn('chapters', I('list') + '<span>Chapters</span>', 'Chapters', 'ltool') + '</div>' +
       '<button class="whole" data-l="chapters" aria-label="Where you are in the book">' + spine(b) + '<span class="wline"><span></span><span></span></span></button>' +
-      '<button class="act backto" data-l="undo" hidden>' + I('replay') + '<span></span></button></div></div>';
+      '<button class="act backto" data-l="undo" hidden>' + I('replay') + '<span></span></button></div></div>');
     wireSeek();
     paint();
   }
@@ -692,7 +690,7 @@ window.Books = (() => {
         '<ul class="chaps">' + b.chapters.map((c, i) => chapterRow(book, c, i, t)).join('') + '</ul></div>';
       box.addEventListener('click', (e) => {
         const m = e.target.closest('[data-mark]'), a = e.target.closest('[data-listen]');
-        if (m) { done(); markMenu(b, m.dataset.mark); } else if (a) { e.preventDefault(); done(); if (a.dataset.at) jump(Number(a.dataset.at)); if (el.paused) start(); }
+        if (m) done().then(() => markMenu(b, m.dataset.mark)); else if (a) { e.preventDefault(); done(); if (a.dataset.at) jump(Number(a.dataset.at)); if (el.paused) start(); }
       });
       const row = box.querySelectorAll('.chaps:not(.marks) li')[here];
       row.scrollIntoView({ block: 'center' });
@@ -724,11 +722,11 @@ window.Books = (() => {
   const settings = () => '<div class="sets bset" data-g="0">' + rowsHtml(0) + '</div><h2>Sleep timer</h2><div class="sets bset" data-g="1">' + rowsHtml(1) + '</div>';
   function drawSettings() { document.querySelectorAll('.bset').forEach((n) => { n.innerHTML = rowsHtml(Number(n.dataset.g)); }); }
   function wireSettings(root, close) {  // `close`: the sheet it sits in, put away before the next one opens
-    root.querySelectorAll('.bset').forEach((n) => n.addEventListener('click', (e) => {
+    root.querySelectorAll('.bset').forEach((n) => n.addEventListener('click', async (e) => {
       const x = e.target.closest('[data-bs]'), r = x && ROWS.find((k) => k.key === x.dataset.bs);
       if (!r) return;
       if (!r.word) return keep({ [r.key]: !set[r.key] });
-      if (close) close();
+      if (close) await close();
       if (r.go) return r.go();
       choose(r.t, r.of.map((v) => ({ t: r.word(v), on: set[r.key] === v, go: () => { keep({ [r.key]: v }); paint(); } })), r.s);
     }));
@@ -785,5 +783,5 @@ window.Books = (() => {
     took(N.settings(set));
   }
 
-  return { wake, settings, wireSettings, page, bookPage, listen, homeStrip, pause, moved, repaintDownload, sendMarks, _el: el };
+  return { wake, settings, wireSettings, page, bookPage, listen, pause, moved, repaintDownload, sendMarks, _el: el };
 })();

@@ -296,12 +296,18 @@ window.Player = (() => {
     closeMenu();
     root.classList.add('hide');
   }
+  let leaveMenu = null;  // (the panel is a layer: the phone's back button closes it, see layer() in app.js)
   function closeMenu() {
+    if (!root || !root.querySelector('.menu')) return false;
+    dropMenu();
+    leaveMenu();
+    return true;
+  }
+  function dropMenu() {
     const m = root && root.querySelector('.menu');
-    if (!m) return false;
+    if (!m) return;
     m.classList.add('out');
     setTimeout(() => m.remove(), 200);
-    return true;
   }
   function wake() { if (root) show(false); }
   function toggleUi() {
@@ -521,6 +527,7 @@ window.Player = (() => {
     });
     ['pointerdown', 'scroll', 'wheel'].forEach((t) => m.addEventListener(t, wake, { passive: true }));  // reading it: not yet
     root.appendChild(m);
+    leaveMenu = Catfin.layer(dropMenu);
     wake();  // like the rest, it fades after a few seconds without a tap
   }
 
@@ -653,9 +660,12 @@ window.Player = (() => {
     if (!root || !casting || moving) return;
     if (ended) return tvStopped(ended.why);
     if (t.item !== item.id) {  // the TV went on to the next episode
-      history.replaceState(null, '', '#/play/' + t.item);
       moving = true;
-      return load(t.item).catch(() => {}).finally(() => { moving = false; });
+      return Catfin.closeLayers().then(() => {
+        if (!root) return null;
+        history.replaceState(null, '', '#/play/' + t.item);
+        return load(t.item);
+      }).catch(() => {}).finally(() => { moving = false; });
     }
     paintTv();
   });
@@ -716,10 +726,12 @@ window.Player = (() => {
     if (!creditsOff && !card && !video.paused && !video.ended) nextCard(true);
   }
   function clearCountdown() { clearInterval(countdown); countdown = null; }
-  function hideCard() { clearCountdown(); if (root) root.querySelectorAll('.card-next, .menu').forEach((c) => c.remove()); }
+  function hideCard() { clearCountdown(); closeMenu(); if (root) root.querySelectorAll('.card-next').forEach((c) => c.remove()); }
   async function next() {
     if (!item || !item.next) return;
     const id = item.next;
+    await Catfin.closeLayers();  // (the address to change is the player's own, not the panel's)
+    if (!root) return;
     history.replaceState(null, '', '#/play/' + id);
     await load(id);
   }
