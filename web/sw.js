@@ -3,9 +3,10 @@
 // - Phone downloads: /offline/<file id> (and /offline/<file id>/<n>.vtt, .../cover.jpg) are answered from Cache Storage, with range
 //   requests sliced out of the stored file, so the same <video> plays them. Background Fetch downloads land here.
 // - Everything else, above all /media, /subs and /api, goes straight to the server untouched.
-const SHELL = 'catfin-shell-v7';
+const SHELL = 'catfin-shell-v8';
 const OFFLINE = 'catfin-offline';
-const FILES = ['/', '/app.js', '/app.css', '/player.js', '/cast.js', '/stream.js', '/offline.js', '/books.js', '/books.css', '/icons.js', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png'];
+const APP = new URL(self.location.href).searchParams.has('app');  // in the Android app: it answers /offline/ itself, from files
+const FILES = ['/', '/app.js', '/app.css', '/native.js', '/player.js', '/cast.js', '/stream.js', '/offline.js', '/books.js', '/books.css', '/icons.js', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
@@ -41,6 +42,7 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
   if (url.pathname.startsWith('/offline/')) {
+    if (APP) return;
     e.respondWith(fromOffline(e.request, url.pathname));
     return;
   }

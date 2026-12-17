@@ -14,3 +14,12 @@ __pycache__/
 *.mp4
 *.srt
 *.vtt
+
+# the Android app: this computer's own settings, and what a build leaves
+android/local.properties
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+*.apk
+web/app/

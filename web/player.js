@@ -77,6 +77,7 @@ window.Player = (() => {
     video.addEventListener('play', () => { paintPlay(); if (!root.querySelector('.card-next.credits')) hideCard(); wake(); });
     video.addEventListener('pause', () => { paintPlay(); save(); wake(); });
     video.addEventListener('seeked', () => save());
+    if (window.Native) ['play', 'pause', 'emptied'].forEach((t) => video.addEventListener(t, (e) => window.Native.awake(!e.target.paused)));  // (the screen stays on while it plays)
     video.addEventListener('waiting', () => { root.querySelector('.spinner').hidden = false; stallStart(); });
     video.addEventListener('playing', () => { root.querySelector('.spinner').hidden = true; played = true; stallEnd('playing'); });
     video.addEventListener('pause', () => stallEnd('paused'));
@@ -591,7 +592,7 @@ window.Player = (() => {
     video = window.Cast.video(item);
     fullByUs = false;
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (_) { /* never locked */ }
+    unturn();
     root.classList.add('casting');
     const art = (item.show && item.show.art) || item.art || {};
     const pic = Catfin.stillOf(item) || art.backdrop || art.poster;
@@ -757,8 +758,9 @@ window.Player = (() => {
   // A phone: the video opens in landscape, and the button turns it the other way. The screen is turned without asking
   // for full screen where the browser allows it (the installed app), because full screen makes Chrome show its own
   // "drag from top to exit full screen" note; only when turning is refused is full screen asked for, then turned.
-  const touch = matchMedia('(pointer: coarse)').matches;
+  const touch = !!window.Native || matchMedia('(pointer: coarse)').matches;
   async function turn(to) {
+    if (window.Native) { window.Native.turn(to); return true; }
     const o = screen.orientation;
     if (!o || !o.lock) return false;
     try { await o.lock(to); return true; } catch (_) { /* this browser wants full screen first */ }
@@ -766,6 +768,10 @@ window.Player = (() => {
       try { await root.requestFullscreen({ navigationUI: 'hide' }); fullByUs = true; await o.lock(to); return true; } catch (_) { return false; }
     }
     return false;
+  }
+  function unturn() {
+    if (window.Native) return window.Native.turn('');
+    try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (_) { /* never locked */ }
   }
   function landscapeNow() { return screen.orientation ? screen.orientation.type.startsWith('landscape') : innerWidth > innerHeight; }
   function rotate() { turn(landscapeNow() ? 'portrait' : 'landscape'); }
@@ -855,7 +861,7 @@ window.Player = (() => {
     casting = false;  // (a TV plays on)
     fullByUs = false;  // (leaving full screen here is not a back press)
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (_) { /* never locked */ }
+    unturn();
     ready = false;
     item = null;
     root = null;

@@ -133,6 +133,14 @@ async function menu(title, rows, sub) {
   }, sub);
   if (go) go();
 }
+// One out of a list, the chosen one ticked: rows of { t, s, on, go }
+const choose = (title, rows, sub) => sheet(title, (box, close) => {
+  box.innerHTML = '<ul class="choices plain">' + rows.map((r, i) => '<li><button data-i="' + i + '" class="' + (r.on ? 'on' : '') + '"><span>' + esc(r.t) + (r.s ? '<small>' + esc(r.s) + '</small>' : '') + '</span>' + I('check') + '</button></li>').join('') + '</ul>';
+  box.querySelectorAll('[data-i]').forEach((x) => x.addEventListener('click', () => { close(); rows[x.dataset.i].go(); }));
+}, sub);
+// A line in Settings: what it is, and its value (a tap opens the choices) or a switch. `attr` says which one it is.
+const setRow = (attr, t, s, val) => '<button class="switchrow" ' + attr + (typeof val === 'boolean' ? ' role="switch" aria-checked="' + val + '"' : '') + '><span class="grow"><b>' + esc(t) + '</b>' + (s ? '<small>' + esc(s) + '</small>' : '') + '</span>' +
+  (typeof val === 'boolean' ? '<i class="switch"></i>' : '<span class="val">' + esc(val) + '</span>') + '</button>';
 
 // ---------- pictures
 const img = (src, alt = '') => src ? '<img src="' + esc(src) + '" alt="' + esc(alt) + '" loading="lazy" decoding="async">' : '';
@@ -581,32 +589,45 @@ async function prefs(fresh = false) {
   if (!prefsCache || fresh) prefsCache = await get('/api/prefs');
   return prefsCache;
 }
+// the films' and series' settings, kept on the server: `of` is the list to choose from, the first that fits is shown
+const LANGS = Object.entries(LANG_NAMES);
+const PREFS = [
+  { key: 'audio', t: 'Soundtrack', of: [...LANGS, ['orig', 'The file’s own']], sub: 'English when a file doesn’t have it. Episodes that are ready take a minute or two each to switch.' },
+  { key: 'subs', t: 'Subtitles', of: [['off', 'Off'], ...LANGS], sub: 'Shown when an episode has them. Switching them in the player changes this too.' },
+  { key: 'keep_ahead', t: 'Next episodes ready', s: 'Only for series where you switched it on.', of: [2, 3, 5].map((n) => [n, String(n)]) },
+  { key: 'keep_after', t: 'Clear watched episodes', s: 'Of those series. Your place and ticks stay.', of: [['now', 'Right away'], ['day', 'After a day'], ['week', 'After a week'], ['never', 'Never']] },
+];
+const prefRows = (p) => PREFS.map((r) => setRow('data-pref="' + r.key + '"', r.t, r.s, (r.of.find(([v]) => v === p[r.key]) || ['', ''])[1])).join('');
+function pickPref(key) {
+  const r = PREFS.find((x) => x.key === key);
+  choose(r.t, r.of.map(([v, word]) => ({ t: word, on: prefsCache[key] === v, go: () => setPref(key, v) })), r.sub || r.s);
+}
+async function setPref(key, v) {
+  try {
+    const r = prefsCache = await post('/api/prefs', { [key]: v });
+    if ($('#prefs')) $('#prefs').innerHTML = prefRows(r);
+    if (key === 'audio') toast(r.redo ? r.redo + ' ready episode' + (r.redo > 1 ? 's' : '') + ' switch to this soundtrack in a few minutes.' : 'Saved. New episodes get this soundtrack.', 4000);
+    else toast('Saved', 1500);
+  } catch (e) { toast(esc(e instanceof NoNetwork ? 'No connection to ' + HOST + '.' : e.message || e)); }
+}
 async function about() {
   const [s, p] = await Promise.all([get('/api/status'), prefs(true)]);
-  const choice = (kind, value, word, on) => '<li><button class="' + (on ? 'on' : '') + '" data-pref="' + kind + '" data-v="' + value + '">' + esc(word) + I('check') + '</button></li>';
   let h = '<div class="page"><h1>Settings</h1>' +
-    '<h2>Sound</h2><ul class="choices">' + Object.entries(LANG_NAMES).map(([k, w]) => choice('audio', k, w, p.audio === k)).join('') +
-    choice('audio', 'orig', 'The file’s own soundtrack', p.audio === 'orig') + '</ul>' +
-    '<p class="setting-note">A browser plays one soundtrack per video, so this is the one you get (English when a file doesn’t have it). After a change, the ready episodes take a minute or two each to switch.</p>' +
-    '<h2>Subtitles</h2><ul class="choices">' + choice('subs', 'off', 'Off', p.subs === 'off') + Object.entries(LANG_NAMES).map(([k, w]) => choice('subs', k, w, p.subs === k)).join('') + '</ul>' +
-    '<p class="setting-note">Shown whenever an episode has them in this language. In the player you can switch them for the moment; that becomes the setting.</p>' +
-    '<h2>Next episodes</h2><p class="setting-note">For the series where you switch on “Always have the next episodes ready”.</p><ul class="choices">' + [2, 3, 5].map((n) => choice('keep_ahead', n, n + ' episodes ready', p.keep_ahead === n)).join('') + '</ul>' +
-    '<ul class="choices">' + [['now', 'Watched ones are cleared once you’ve finished them'], ['day', 'Watched ones are cleared a day later'], ['week', 'Watched ones are cleared a week later'], ['never', 'Watched ones stay']]
-      .map(([k, w]) => choice('keep_after', k, w, p.keep_after === k)).join('') + '</ul>' +
-    '<p class="setting-note">Clearing only frees the space: they stay in your collection, and so do your place and ticks.</p>' +
-    '<h2>Audiobooks</h2><p class="setting-note">For this ' + THIS + '; another device keeps its own.</p>' + window.Books.settings() +
+    '<h2>Films and series</h2><div class="sets" id="prefs">' + prefRows(p) + '</div>' +
+    '<h2>Audiobooks <small>on this ' + THIS + '</small></h2>' + window.Books.settings() +
     '<h2>About Catfin</h2><dl class="kv">' +
     '<dt>Library</dt><dd>' + s.shows + ' series, ' + s.episodes + ' episodes, ' + s.films + ' films' + (s.books ? ', ' + plural(s.books, 'audiobook') : '') + '</dd>' +
-    '<dt>Ready to watch</dt><dd>' + bytes(s.server_bytes) + ' on ' + esc(HOST) + ' · ' + bytes(s.free_bytes) + ' free</dd>' +
-    '<dt>Getting ready</dt><dd>' + (s.converting ? esc(s.converting.rel_path.split('/').pop()) + ' · ' + Math.round((s.converting.progress || 0) * 100) + '%' : 'nothing') +
-    (s.convert_queue > 1 ? ' · ' + (s.convert_queue - 1) + ' more' : '') + '</dd>' +
-    '<dt>This device</dt><dd>' + device() + '</dd><dt>Version</dt><dd>' + esc(s.version) + '</dd></dl>' +
-    '<div class="row-actions"><button class="btn" id="rescan">Look for new files on ' + esc(HOST) + '</button></div>';
+    '<dt>Space</dt><dd>' + bytes(s.server_bytes) + ' used on ' + esc(HOST) + ', ' + bytes(s.free_bytes) + ' free</dd>' +
+    (s.converting ? '<dt>Getting ready</dt><dd>' + esc(s.converting.rel_path.split('/').pop()) + ' · ' + Math.round((s.converting.progress || 0) * 100) + '%' + (s.convert_queue > 1 ? ' · ' + (s.convert_queue - 1) + ' more' : '') + '</dd>' : '') +
+    '<dt>Version</dt><dd>' + esc(s.version) + '</dd></dl>' +
+    '<div class="row-actions">' + (!s.app ? '' : window.Native ? (s.app > window.Native.version ? '<button class="btn main" id="newapp">Update the app</button>' : '')
+      : device() === 'Phone' && /Android/i.test(navigator.userAgent) ? '<a class="btn main" href="/app/catfin.apk" download>Get the Android app</a>' : '') + '<button class="btn" id="rescan">Look for new files on ' + esc(HOST) + '</button></div>';
   if (s.problems.length) {
     h += '<h2>Files that can’t play</h2><ul class="list">' + s.problems.map((p) => '<li><span class="grow"><div class="t">' + esc(p.rel_path.split('/').pop()) + '</div><div class="d">' + esc(p.status) + (p.error ? ': ' + esc(p.error) : '') + '</div></span></li>').join('') + '</ul>';
   }
   view.innerHTML = h + '<p class="credits">Pictures and descriptions: TVmaze, IMDb, Wikipedia and Wikidata. Ratings: IMDb, Rotten Tomatoes. Books: Audible.</p></div>';
   window.Books.wireSettings(view);
+  if ($('#newapp')) $('#newapp').addEventListener('click', () => { window.Native.update(); toast('Fetching it… Android then asks to install it.', 5000); });
   $('#rescan').addEventListener('click', async () => { await post('/api/rescan', {}); toast('Looking…'); setTimeout(() => route(), 3000); });
 }
 
@@ -649,17 +670,7 @@ document.addEventListener('click', async (ev) => {
   const more = t('[data-more]');
   if (more) { more.classList.toggle('open'); return; }
   const pref = t('[data-pref]');
-  if (pref) {
-    const kind = pref.dataset.pref, v = pref.dataset.v;
-    pref.closest('ul').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b === pref));
-    try {
-      const r = await post('/api/prefs', { [kind]: kind === 'keep_ahead' ? Number(v) : v });
-      prefsCache = r;
-      if (kind === 'audio') toast(r.redo ? r.redo + ' ready episode' + (r.redo > 1 ? 's' : '') + ' switch to this soundtrack in a few minutes.' : 'Saved. New episodes get this soundtrack.', 4000);
-      else toast('Saved', 1500);
-    } catch (e) { toast(esc(e.message || e)); }
-    return;
-  }
+  if (pref) { pickPref(pref.dataset.pref); return; }
   // Select mode on a show page: tick episodes, then act on all of them from the bar at the bottom
   if (t('[data-pick-start]')) { picking = { show: t('[data-pick-start]').dataset.pickStart, ids: new Set() }; return renderShow(lastShow); }
   if (t('[data-pick-done]')) { picking = null; return renderShow(lastShow); }
@@ -813,7 +824,7 @@ window.Offline.onChange(() => {
 
 window.Catfin = { get, post, toast, hideToast, esc, clock, bytes, epLabel, device, route, NoNetwork, stillOf, minutes, ask,
   sheet, waitFor: (item) => { driveRate = item.drive_rate || 0; return waitFor(item.size); }, prefs, setPrefs: (p) => { prefsCache = p; }, host: () => HOST,
-  menu, ring, stars, paint, plural, download, dropDownload, THIS };
+  menu, choose, setRow, ring, stars, paint, plural, download, dropDownload, THIS };
 // the server's name from its config (the last one known is used meanwhile, and offline)
 prefs().then((p) => {
   if (!p.server_name || p.server_name === HOST) return;
@@ -854,7 +865,8 @@ function goBack(fallback) {
   else location.replace(location.pathname + location.search + fallback);
 }
 window.Catfin.goBack = goBack;
+window.Books.wake();
 route(true);
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js').then(() => { window.Offline.resume(); window.Offline.flush(); window.Books.sendMarks(); }).catch(() => {});
+  navigator.serviceWorker.register(window.Native ? '/sw.js?app=1' : '/sw.js').then(() => { window.Offline.resume(); window.Offline.flush(); window.Books.sendMarks(); }).catch(() => {});
 }

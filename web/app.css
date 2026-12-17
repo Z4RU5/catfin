@@ -274,7 +274,15 @@ h2 { font-size: 17px; font-weight: 700; letter-spacing: -.01em; margin: 34px 0 1
 .choices button .i { margin-left: auto; color: var(--red); visibility: hidden; width: 20px; height: 20px; stroke-width: 2.4; }
 .choices button.on .i { visibility: visible; }
 .credits { color: var(--faint); font-size: 12.5px; margin-top: 40px; }
-.setting-note { color: var(--dim); font-size: 13px; margin: 8px 2px 0; line-height: 1.5; }
+/* Settings: a line per setting, its value on the right */
+.sets { max-width: 560px; border-bottom: 1px solid var(--line); }
+.sets .switchrow { margin-top: 0; padding: 13px 0; border-bottom: 0; min-height: 54px; }
+.sets .val { flex: none; color: var(--dim); font-size: 14.5px; font-weight: 600; }
+h2 small { margin-left: 6px; color: var(--dim); font-size: 13px; font-weight: 500; letter-spacing: 0; }
+.choices.plain button { align-items: center; }
+.sheet-box .choices.plain button .i { margin-left: auto; visibility: hidden; color: var(--red); stroke-width: 2.4; }
+.sheet-box .choices.plain button.on .i { visibility: visible; }
+.sheet-box .choices.plain, .sheet-box .scroll { max-height: 62vh; overflow-y: auto; overscroll-behavior: contain; }
 
 /* ---------- toast */
 .toast { position: fixed; left: 50%; bottom: calc(84px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 60;

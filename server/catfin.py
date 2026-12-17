@@ -39,11 +39,11 @@ import stream  # noqa: E402
 
 WEB = os.path.join(os.path.dirname(HERE), "web")
 STATIC = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/app.css": "app.css",
-          "/player.js": "player.js", "/cast.js": "cast.js", "/stream.js": "stream.js", "/offline.js": "offline.js", "/books.js": "books.js", "/books.css": "books.css", "/icons.js": "icons.js", "/sw.js": "sw.js", "/manifest.webmanifest": "manifest.webmanifest",
+          "/player.js": "player.js", "/cast.js": "cast.js", "/stream.js": "stream.js", "/offline.js": "offline.js", "/books.js": "books.js", "/books.css": "books.css", "/icons.js": "icons.js", "/native.js": "native.js", "/app/catfin.apk": "app/catfin.apk", "/sw.js": "sw.js", "/manifest.webmanifest": "manifest.webmanifest",
           "/icons/icon.svg": "icons/icon.svg", "/icons/icon-192.png": "icons/icon-192.png",
           "/icons/icon-512.png": "icons/icon-512.png", "/icons/icon-maskable.png": "icons/icon-maskable.png"}
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
-         ".webmanifest": "application/manifest+json; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png"}
+         ".webmanifest": "application/manifest+json; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".apk": "application/vnd.android.package-archive"}
 SECURITY = {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cross-Origin-Resource-Policy": "same-origin"}
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; "
        "connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; "
@@ -393,11 +393,20 @@ def set_prefs(body):
     return {**prefs(), **out}
 
 
+def app_version():
+    """The Android app waiting in web/app/ (android/release.ps1 puts it there); 0: none."""
+    try:
+        with open(os.path.join(WEB, "app", "version"), encoding="ascii") as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return 0
+
+
 def status():
     counts = {r["kind"]: r["n"] for r in db.rows("SELECT kind, COUNT(*) n FROM items WHERE missing=0 GROUP BY kind")}
     du = shutil.disk_usage(CONF["data"])
     last = db.get_meta("last_scan")
-    return {"version": version(), "started": STARTED, "shows": counts.get("show", 0), "episodes": counts.get("episode", 0),
+    return {"version": version(), "app": app_version(), "started": STARTED, "shows": counts.get("show", 0), "episodes": counts.get("episode", 0),
             "films": counts.get("film", 0), "books": counts.get("book", 0), "free_bytes": du.free, "total_bytes": du.total, "server_bytes": drive.server_bytes(),
             "last_scan": float(last) if last else None, "convert_queue": convert.queue_length(),
             "converting": db.row("SELECT rel_path, progress FROM files WHERE status='converting' AND role='video' LIMIT 1"),

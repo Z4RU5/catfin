@@ -4,8 +4,8 @@ A small media server for your own series, films and audiobooks, made as an alter
 who wanted none of them: no accounts, no login screen, no third-party server software, no telemetry.
 
 Catfin runs on a home server (any Linux box with systemd), is reached only over [Tailscale](https://tailscale.com),
-and knows who you are from Tailscale itself: if you are not the owner, you get nothing. The app is a plain web page
-that installs to a phone's home screen from Chrome; nothing comes from an app store.
+and knows who you are from Tailscale itself: if you are not the owner, you get nothing. The app is a plain web page; for
+Android there is also a small app around it, which your own server hands out. Nothing comes from an app store.
 
 ## What it does
 
@@ -47,6 +47,10 @@ that installs to a phone's home screen from Chrome; nothing comes from an app st
   some minutes after you set the timer (about when you dozed off), where you set it, or where it stopped. All of it can be set, per device, in Settings. A big jump can be taken back. Books go on playing while you look around the rest of the app, with
   lock-screen controls, and download to the phone like a film does. The place follows you between devices; the week's listening time
   is kept too.
+- **An Android app** (`android/`, 2 MB, optional): the same pages, with a book player of its own (Media3), because a web page can't do
+  everything at night. With the screen off a shake starts the sleep timer over, also in the first minutes after it stopped the book, and
+  the headphones' play button goes on with the last book even when the app is closed. Downloads are the app's own files and
+  continue where they were after a lost network. It updates itself from your server (Settings ▸ Update the app).
 - **Posters, stills, descriptions and ratings** (IMDb, Rotten Tomatoes) from open sources that need no account or API
   key: TVmaze, IMDb's public rating files and title lookup, Wikidata and Wikipedia (TheIntroDB for the skip
   buttons, Audible's public catalogue for books: description, series, and chapter names where the file has only numbers). Only the server fetches them; your
@@ -118,6 +122,19 @@ next to the files is used as the cover if the book has none of its own.
 `/srv/data/catfin/meta/overrides.json`: `{"<item id>": {"tvmaze": 123}}` or `{"<item id>": {"imdb": "tt0000000"}}`;
 a book: `{"<item id>": {"audible": "B000000000", "shop": "com"}}` (`com` or `co.uk`).
 
+### The Android app
+
+Needs a JDK (17 or newer) and the Android SDK on the PC you deploy from. Write `android/local.properties` (not in git):
+
+```
+sdk.dir=C:/path/to/Android/Sdk
+catfin.server=https://<your-server>.<your-tailnet>.ts.net:8446
+```
+
+(without `catfin.server` the app asks for the address). `powershell -File android/release.ps1` builds it into `web/app/`, the next
+`deploy.ps1` takes it to the server, and Settings shows "Get the Android app" on a phone. It is signed with that PC's debug key
+(`~/.android/debug.keystore`): keep that file, only the same key can update the app.
+
 ## Trying it on a PC
 
 ```
@@ -126,7 +143,7 @@ python server/catfin.py --dev --data <a folder with a library/ folder inside>
 
 `--dev` turns the owner check off and works only on Windows, so it can never be switched on on the server. Then open
 `http://localhost:8098`. Tests: `python -m unittest discover -s tests` (no ffmpeg, no Chromecast needed:
-`tests/fake_chromecast.py` stands in for one).
+`tests/fake_chromecast.py` stands in for one); the app's own: `android/gradlew -p android test`.
 
 ## Limits
 

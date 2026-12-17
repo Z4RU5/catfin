@@ -9,6 +9,7 @@ window.Offline = (() => {
   const KEY = 'catfin.downloads';
   const PENDING = 'catfin.pending';
   const CACHE = 'catfin-offline';
+  const N = window.Native;  // the Android app: it downloads by itself, to files of its own (Downloads.kt), and answers /offline/ from them
   const listeners = new Set();
   const running = new Map(); // fid -> {abort, done, total}
 
@@ -26,7 +27,7 @@ window.Offline = (() => {
   }
   // (a download works as soon as the service worker is registered; playing it needs the page to be under the worker's
   // control, which a page is from its next load on, so no reload is asked for first)
-  function supported() { return 'caches' in window && 'serviceWorker' in navigator && window.isSecureContext; }
+  function supported() { return !!N || 'caches' in window && 'serviceWorker' in navigator && window.isSecureContext; }
 
   // "Download" on something that isn't ready on the server yet (still on the drive, coming over, being converted): it
   // is remembered here, and the download starts by itself once the server has it ready, as long as the app is open
@@ -65,8 +66,9 @@ window.Offline = (() => {
     const it = await Catfin.get('/api/item/' + itemId);
     const f = it.file;
     if (!f || !['ok', 'converted'].includes(f.status) || it.where !== 'server') throw new Error('Only what is on ' + Catfin.host() + ' and ready can be downloaded.');
-    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-    if (navigator.storage && navigator.storage.estimate) {
+    if (N && N.room() < f.size * 1.05) throw new Error('Not enough space on this phone for ' + Catfin.bytes(f.size) + '.');
+    if (!N && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    if (!N && navigator.storage && navigator.storage.estimate) {
       const est = await navigator.storage.estimate();
       if (est.quota && est.quota - est.usage < f.size * 1.05) throw new Error('Not enough space on this phone for ' + Catfin.bytes(f.size) + '.');
     }
@@ -80,11 +82,17 @@ window.Offline = (() => {
         chapters: it.chapters, bookmarks: it.bookmarks, rating: it.rating } : undefined,
     });
     const urls = ['/media/' + f.id].concat(subs.map((s) => s.url), it.cover ? [it.cover] : []);
+    const title = it.show ? it.show.title + ' ' + Catfin.epLabel(it) : it.title;
+    if (N) {
+      running.set(f.id, { abort() {}, done: 0, total: f.size });
+      N.download({ fid: f.id, title, size: f.size, mime: f.mime || 'video/mp4', files: urls.map((url, i) => ({ url, name: i ? url.split('/').pop() : 'main' })) });
+      return;
+    }
     const reg = await navigator.serviceWorker.ready;
     if (reg.backgroundFetch) {
       try {
         const bf = await reg.backgroundFetch.fetch('dl-' + f.id, urls, {
-          title: (it.show ? it.show.title + ' ' + Catfin.epLabel(it) : it.title) + ' · Catfin',
+          title: title + ' · Catfin',
           icons: [{ src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' }],
           downloadTotal: f.size + (urls.length - 1) * 2 * 1024 * 1024,  // (a ceiling: one byte over and Chrome stops it)
         });
@@ -138,6 +146,13 @@ window.Offline = (() => {
   async function remove(fid, keepQuiet) {
     const r = running.get(fid);
     if (r) { try { await r.abort(); } catch (_) { /* already over */ } running.delete(fid); }
+    if (N) N.drop(fid); else await dropCached(fid);
+    const d = all();
+    delete d[fid];
+    store(KEY, d);
+    if (!keepQuiet) emit();
+  }
+  async function dropCached(fid) {
     try {
       const reg = await navigator.serviceWorker.getRegistration();
       const bf = reg && reg.backgroundFetch && await reg.backgroundFetch.get('dl-' + fid);
@@ -148,14 +163,16 @@ window.Offline = (() => {
       const p = new URL(req.url).pathname;
       if (p === '/offline/' + fid || p.startsWith('/offline/' + fid + '/')) await cache.delete(req);
     }
-    const d = all();
-    delete d[fid];
-    store(KEY, d);
-    if (!keepQuiet) emit();
   }
 
   // a download that went on in the background: pick its progress up again when the app opens
   async function resume() {
+    if (N) {
+      N.follow(took);
+      const now = N.downloads();
+      for (const d of Object.values(all())) if (d.state !== 'done' || !now[d.fid]) took(now[d.fid] || { fid: d.fid, state: 'failed', why: 'interrupted' });
+      return;
+    }
     if (!('serviceWorker' in navigator)) return;
     const reg = await navigator.serviceWorker.ready;
     for (const d of Object.values(all())) {
@@ -165,6 +182,14 @@ window.Offline = (() => {
       else if (await (await caches.open(CACHE)).match('/offline/' + d.fid)) put(d.fid, { state: 'done' });
       else put(d.fid, { state: 'failed', why: 'interrupted' });
     }
+  }
+
+  function took(s) {  // how one of the app's downloads stands
+    if (!all()[s.fid]) return;
+    if (s.state === 'downloading') { running.set(s.fid, { abort() {}, done: s.done, total: s.total }); return emit(); }
+    running.delete(s.fid);
+    if (all()[s.fid].state === s.state) return;
+    put(s.fid, s.state === 'done' ? { state: 'done', done_at: Date.now() } : { state: 'failed', why: s.why });
   }
 
   // positions: kept on the phone for downloads, and queued for the server while offline
@@ -194,8 +219,9 @@ window.Offline = (() => {
   }
 
   async function space() {
-    const est = navigator.storage && navigator.storage.estimate ? await navigator.storage.estimate() : {};
     const used = Object.values(all()).filter((d) => d.state === 'done').reduce((n, d) => n + (d.size || 0), 0);
+    if (N) return { used, usage: 0, quota: N.room() };
+    const est = navigator.storage && navigator.storage.estimate ? await navigator.storage.estimate() : {};
     return { used, usage: est.usage, quota: est.quota };
   }
 

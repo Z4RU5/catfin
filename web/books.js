@@ -4,7 +4,7 @@
 // One <audio> for the whole app, outside the pages. The place is saved every 15 s (every minute with the screen off) and at once on pause, jump and
 // leaving; like the video player it sends the time of the place it last knew (`base`), so a phone that sat in a drawer
 // never overwrites where you got to on another device. A big jump can always be taken back ("Back to ...").
-// The sleep timer counts what is played, fades out, and goes on again if you press play soon after; the next day, play
+// The sleep timer counts what is played, fades out over its last minutes, and goes on again if you press play soon after; the next day, play
 // asks where to go on: some minutes after you set the timer (about when you dozed off), where you set it, or where it stopped. Everything works from a download as well, bookmarks included.
 'use strict';
 
@@ -14,19 +14,20 @@ window.Books = (() => {
   const esc = (s) => window.Catfin.esc(s);
   const clock = (s) => window.Catfin.clock(s);
   const view = document.getElementById('view');
-  const SAVE_EVERY = 15e3, BOOK_END = 90, FADE = 20, UNDO = 180e3, AWAKE = 600e3, STEP = 300;
+  const SAVE_EVERY = 15e3, BOOK_END = 90, UNDO = 180e3, AWAKE = 600e3, STEP = 300;
   const PAGE = Math.random().toString(36).slice(2, 8);
-  const me = () => window.Catfin.device() + '#b' + PAGE;
+  const N = window.Native;   // in the Android app its own player does the playing, the timer and the saving (took(), below)
+  const me = () => (N ? N.device : window.Catfin.device() + '#b' + PAGE);
 
   function load(key, or) { try { return JSON.parse(localStorage.getItem(key)) || or; } catch (_) { return or; } }
   function store(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (_) { /* this visit only */ } }
   // this device's way of listening (Settings, and the player's three dots): the speed, how far the two buttons jump, a step back after
-  // a pause, the last timer, whether it starts over, whether play asks the next day, and how many minutes you usually stay awake
-  const set = Object.assign({ speed: 1, back: 15, fwd: 30, soft: true, sleep: 30, again: true, ask: true, awake: 10 }, load('catfin.books', {}));
-  function keep(patch) { Object.assign(set, patch); store('catfin.books', set); drawSettings(); }
+  // a pause, the last timer, the minutes it fades out over, whether play starts it over, whether play asks the next day, and how many minutes you usually stay awake
+  const set = Object.assign({ speed: 1, back: 15, fwd: 30, soft: true, sleep: 30, fade: 3, again: true, ask: true, awake: 10, shake: true }, load('catfin.books', {}));
+  function keep(patch) { Object.assign(set, patch); store('catfin.books', set); if (N) took(N.settings(set)); drawSettings(); }
 
   // ---------- the book that is open
-  const el = new Audio();
+  const el = N ? { paused: true, ended: false, currentTime: 0, pause: () => took(N.pause()), addEventListener() {} } : new Audio();
   el.preload = 'auto';
   let b = null;              // the book as the server told it (or the download remembers it)
   let base = null;           // the server's time of the place we know; null: not known (offline)
@@ -37,7 +38,7 @@ window.Books = (() => {
   // the timer's last run: { id, from (where it was set), at, len, stop (where it stopped the book; none: the app was closed under it) }
   let dozed = load('catfin.dozed', null);
   let early = 0;             // until when "5 minutes earlier" is offered, after going back to the timer
-  const nap = (d) => { dozed = d; store('catfin.dozed', d); };
+  const nap = (d) => { if (N) return took(N.doze(d)); dozed = d; store('catfin.dozed', d); };
 
   const now = () => (ready ? el.currentTime : b ? b.position : 0);
   const length = () => (b ? b.duration : 0);
@@ -74,7 +75,7 @@ window.Books = (() => {
       if (play) (at === null ? resume : start)();
       return Promise.resolve(b);
     }
-    if (play) el.play().catch(() => {});  // (nothing in it yet: this only ties the sound to the tap)
+    if (play && !N) el.play().catch(() => {});  // (nothing in it yet: this only ties the sound to the tap)
     opening = (async () => {
       if (b && ready) { el.pause(); save(); }
       const { book, online } = await fetchBook(id);
@@ -88,15 +89,10 @@ window.Books = (() => {
       pausedAt = (b.updated_at || 0) * 1000;
       heard = 0; undo = null; sleep = null; early = 0;
       const was = b.started ? b.position : 0, pos = at !== null ? at : was;
-      el.src = d ? '/offline/' + d.fid : '/media/' + b.file_id;
-      el.defaultPlaybackRate = el.playbackRate = set.speed;
-      el.volume = 1;
-      await new Promise((ok, no) => {
-        el.addEventListener('loadedmetadata', ok, { once: true });
-        el.addEventListener('error', () => no(new Error('Can’t open the sound of this book.')), { once: true });
-        el.load();
-      });
-      el.currentTime = pos;
+      if (N) {
+        took(N.open({ id, title: b.title, author: b.author || '', duration: b.duration, file: b.file_id, offline: !!d, cover: b.cover || '', cover_file: d && b.cover ? 'cover.jpg' : '', position: pos, base,
+          watched: !!b.watched, paused_at: Math.round(pausedAt), chapters: b.chapters.map((c) => ({ start: c.start, end: c.end, name: nameOf(c) })), page: b }));
+      } else await openHere(d ? '/offline/' + d.fid : '/media/' + b.file_id, pos);
       b.position = savedPos = pos;
       ready = true;
       if (was && Math.abs(pos - was) > 45) undo = { pos: was, until: Date.now() + UNDO };
@@ -107,9 +103,48 @@ window.Books = (() => {
     opening.catch(() => {}).then(() => { opening = null; });
     return opening;
   }
+  async function openHere(src, pos) {
+    el.src = src;
+    el.defaultPlaybackRate = el.playbackRate = set.speed;
+    el.volume = 1;
+    await new Promise((ok, no) => {
+      el.addEventListener('loadedmetadata', ok, { once: true });
+      el.addEventListener('error', () => no(new Error('Can’t open the sound of this book.')), { once: true });
+      el.load();
+    });
+    el.currentTime = pos;
+  }
+
+  // ---------- in the app: its player says how it stands, four times a second while this page is seen; the page follows
+  function took(s) {
+    if (!s) return;
+    if (!s.id) { if (b && ready) gone(); return; }
+    if (!b || (b.id !== s.id && ready)) {  // (this page is new, or a headphone button opened the last book)
+      const was = N.book();
+      if (!was) return;
+      b = Object.assign(was.page, { bookmarks: marksOf(s.id, was.page.bookmarks || []) });
+      undo = null;
+      ready = true;
+    }
+    if (b.id !== s.id) return;  // (another one is just being opened)
+    const turned = el.paused !== s.paused || !sleep !== !s.sleep;
+    Object.assign(el, { paused: s.paused, ended: s.ended, currentTime: s.pos });
+    Object.assign(b, { position: s.pos, started: s.started, watched: s.watched });
+    base = s.base; sleep = s.sleep; dozed = s.dozed; pausedAt = s.pausedAt;
+    document.body.classList.toggle('bwait', s.waiting);
+    if (s.paused ? turned : Date.now() - savedAt > SAVE_EVERY) { savedAt = Date.now(); window.Offline.savePosition(b.id, s.pos, b.duration, s.watched); }
+    for (const n of s.notes || []) {
+      if (n.kind === 'moved') undo = { pos: n.pos, until: Date.now() + UNDO };
+      window.Catfin.toast({ again: 'Sleep timer on again', over: 'Sleep timer started over', moved: 'Picked up where you left off on another device',
+        offline: 'No connection to ' + esc(window.Catfin.host()) + '.', broken: 'Can’t play this book.' }[n.kind], 3000);
+    }
+    if (turned) paint(); else paintMoving();
+  }
+  function go(t) { if (N) took(N.seek(t)); else el.currentTime = t; }
 
   function start() {
     if (!b || !ready) return;
+    if (N) return took(N.play());
     const away = Date.now() - pausedAt;
     if (el.paused && set.soft && pausedAt && el.currentTime > 30) {  // (longer away, more to catch up on)
       const step = away > 864e5 ? 30 : away > 36e5 ? 15 : away > 6e4 ? 5 : 0;
@@ -117,9 +152,11 @@ window.Books = (() => {
     }
     if (sleep && away > AWAKE) sleep = null;  // (paused by hand long ago: that evening is over)
     if (set.again && dozed && dozed.id === b.id && Date.now() - dozed.at < AWAKE && !sleep) {  // still awake: the same timer once more
+      el.currentTime = Math.max(dozed.from, el.currentTime - fadeOf(dozed.len) * set.speed / 3);  // (the end of the fade was too quiet to follow)
       setSleep(dozed.len);
       window.Catfin.toast('Sleep timer on again', 2500);
     }
+    stir();
     if (el.ended || el.currentTime > length() - 1) el.currentTime = 0;
     el.playbackRate = set.speed;
     el.play().catch((e) => { if (e.name !== 'AbortError') window.Catfin.toast('Tap play to start'); });
@@ -131,26 +168,27 @@ window.Books = (() => {
   }
   const toggle = () => (el.paused ? resume() : el.pause());
   function pause() { if (b && !el.paused) el.pause(); }
-  function close() {
+  function close(keepPlace = true) {
     if (!b) return;
+    if (N) return took(N.close(keepPlace));
     el.pause();
     save();
-    ready = false; b = null; sleep = null; undo = null;
+    gone();
     el.removeAttribute('src');
     el.load();
     if ('mediaSession' in navigator) { navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none'; }
-    paint();
   }
+  function gone() { ready = false; b = null; sleep = null; undo = null; paint(); }
 
   function jump(t, big = true) {
     if (!ready) return;
     const from = el.currentTime;
     t = Math.max(0, Math.min(t, length() - 0.5));
     if (big && Math.abs(t - from) > 45) undo = { pos: from, until: Date.now() + UNDO };
-    el.currentTime = t;
+    go(t);
     paint();
   }
-  const skip = (d) => jump(now() + d, false);
+  const skip = (d) => { if (N) return took(N.skip(d)); stir(); jump(now() + d, false); };
   function chapter(step) {
     if (!ready) return;
     const i = chapterAt(b, now()), into = now() - b.chapters[i].start;
@@ -165,6 +203,7 @@ window.Books = (() => {
 
   // ---------- the sleep timer
   function setSleep(len) {  // minutes, 'chapter', or null for off
+    if (N) { if (typeof len === 'number') keep({ sleep: len }); took(N.sleep(len)); return paint(); }
     el.volume = 1;
     if (len === null) sleep = null;
     else sleep = Object.assign({ from: now(), len }, len === 'chapter' ? { end: b.chapters[chapterAt(b, now())].end } : { left: len * 60 });
@@ -172,25 +211,29 @@ window.Books = (() => {
     nap(sleep && { id: b.id, from: sleep.from, at: Date.now(), len });
     paint();
   }
+  // the last minutes get quieter and quieter; a chapter is heard to its end
+  const fadeOf = (len) => (len === 'chapter' ? 2 : Math.min(set.fade * 60, len * 60 * 0.4));
+  // still awake: a button pressed while it fades (the lock screen's and the headphones' too) starts the timer over
+  function stir() { if (sleep && sleep.end === undefined && sleep.left < fadeOf(sleep.len)) { setSleep(sleep.len); window.Catfin.toast('Sleep timer started over', 2500); } }
   const sleepLeft = () => (!sleep ? 0 : sleep.end !== undefined ? Math.max(0, (sleep.end - now()) / set.speed) : sleep.left);
   function sleepTick(dt) {
     if (!sleep) return;
     if (sleep.end === undefined) sleep.left -= dt;
     else if (now() > sleep.end + 2 || now() < sleep.from - 2) Object.assign(sleep, { end: b.chapters[chapterAt(b, now())].end });  // (jumped: the chapter you are in now)
-    const left = sleepLeft(), fade = sleep.end === undefined ? FADE : 2;
+    const left = sleepLeft();
     if (left <= 0.15) {
       const s = sleep;
       sleep = null;
       el.pause();
       el.volume = 1;
       nap({ id: b.id, from: s.from, at: Date.now(), len: s.len, stop: now() });
-    } else el.volume = Math.max(0.02, Math.min(1, left / fade));
+    } else el.volume = Math.max(0.02, Math.min(1, left / fadeOf(sleep.len)) ** 1.5);
   }
 
   // ---------- saving the place, and the time listened
   const today = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
   async function save(keepalive = false) {
-    if (!b || !ready) return;
+    if (N || !b || !ready) return;
     const book = b, pos = el.currentTime, part = Math.round(heard);
     if (Math.abs(pos - savedPos) < 0.5 && !part) return;
     savedPos = pos;
@@ -211,6 +254,7 @@ window.Books = (() => {
     }
   }
   function adopt(r) {  // another device went on from here: carry on from its place
+    if (N) return took(N.adopt(r.position, r.updated_at));
     base = r.updated_at;
     if (r.position > 30 && Math.abs(r.position - now()) > 10) {
       undo = { pos: now(), until: Date.now() + UNDO };
@@ -323,7 +367,9 @@ window.Books = (() => {
       n.classList.toggle('on', i === (chosen === undefined ? (t > 30 ? here : -1) : chosen));
     });
   }
-  function paintTint(color) { document.documentElement.style.setProperty('--tint', color || '#141416'); }
+  let tint = '#141416';
+  function paintTint(color) { tint = color || '#141416'; document.documentElement.style.setProperty('--tint', tint); bars(); }
+  function bars() { if (N) N.tint(document.body.classList.contains('room') ? tint : '#0a0a0b'); }  // (the phone's own bars, above and below the page)
 
   // ---------- cards and shelves
   const bookNo = (book) => (book.series && book.series.n != null ? 'Book ' + book.series.n : '');
@@ -479,7 +525,7 @@ window.Books = (() => {
     return rows;
   }
   async function finish(x) {
-    if (b && b.id === x.id) close();
+    if (b && b.id === x.id) close(false);
     try { await window.Catfin.post('/api/watched', { item: x.id, watched: !x.watched }); window.Offline.savePosition(x.id, 0, x.duration, !x.watched); } catch (e) { window.Catfin.toast(esc(e instanceof window.Catfin.NoNetwork ? 'No connection.' : e.message)); }
     window.Catfin.route();
   }
@@ -597,10 +643,7 @@ window.Books = (() => {
   }
 
   // ---------- the player's sheets
-  const choose = (title, rows, sub) => window.Catfin.sheet(title, (box, done) => {
-    box.innerHTML = '<ul class="choices plain">' + rows.map((r, i) => '<li><button data-i="' + i + '" class="' + (r.on ? 'on' : '') + '"><span>' + esc(r.t) + (r.s ? '<small>' + esc(r.s) + '</small>' : '') + '</span>' + I('check') + '</button></li>').join('') + '</ul>';
-    box.querySelectorAll('[data-i]').forEach((x) => x.addEventListener('click', () => { done(); rows[x.dataset.i].go(); }));
-  }, sub);
+  const choose = (...a) => window.Catfin.choose(...a);
   function speedSheet() {
     window.Catfin.sheet('Speed', (box, done) => {
       const steps = [1, 1.1, 1.2, 1.35, 1.5, 1.75, 2];
@@ -616,11 +659,11 @@ window.Books = (() => {
     const c = b.chapters[chapterAt(b, now())], rows = [];
     if (sleep) {
       rows.push({ t: 'Turn it off', go: () => setSleep(null) });
-      if (sleep.end === undefined) rows.push({ t: '10 minutes more', go: () => { sleep.left += 600; el.volume = 1; paint(); } });
+      if (sleep.end === undefined) rows.push({ t: '10 minutes more', go: () => { if (N) return took(N.moreSleep(600)); sleep.left += 600; el.volume = 1; paint(); } });
     }
     rows.push({ t: 'At the end of this chapter', s: hm((c.end - now()) / set.speed), on: sleep && sleep.len === 'chapter', go: () => setSleep('chapter') });
     [5, 10, 15, 30, 45, 60, 90].forEach((m) => rows.push({ t: window.Catfin.plural(m, 'minute'), s: m === set.sleep && !sleep ? 'As last time' : '', on: sleep && sleep.len === m, go: () => setSleep(m) }));
-    choose('Sleep timer', rows, sleep ? 'Stops in ' + clock(sleepLeft()) + '.' : 'Fades out, then stops. Next time you can go on from about where you dozed off.');
+    choose('Sleep timer', rows, sleep ? 'Stops in ' + clock(sleepLeft()) + '.' : 'Gets quieter at the end, then stops. Still awake? ' + (N && set.shake ? 'Shake the phone to start it over.' : 'Play or skip starts it over.'));
   }
   // about where you dozed off: so many minutes of listening after you set the timer; on a shorter timer, where you set it
   function dozedOff() {
@@ -667,27 +710,28 @@ window.Books = (() => {
 
   // ---------- the settings: one list, in Settings and in the player
   const ROWS = [
-    { key: 'back', t: 'Back button', s: 'How far it jumps back.', of: [10, 15, 30, 60], word: (v) => v + ' seconds' },
-    { key: 'fwd', t: 'Forward button', s: 'How far it jumps ahead.', of: [10, 15, 30, 60], word: (v) => v + ' seconds' },
-    { key: 'speed', t: 'Speed', s: 'For every book.', word: (v) => v + '×', go: () => speedSheet() },
-    { key: 'soft', t: 'Step back after a pause', s: '5 seconds after a minute, 15 after an hour, 30 after a day.' },
-    { key: 'ask', t: 'After a night on the sleep timer, ask where to go on', s: 'About where you dozed off, where you set the timer, or where it stopped.' },
-    { key: 'awake', t: 'How long you stay awake', s: 'After setting the timer. That’s the spot it offers first.', of: [5, 10, 15, 20, 30], word: (v) => v + ' minutes' },
-    { key: 'again', t: 'Start the sleep timer again', s: 'When you press play within ten minutes of it stopping.' },
+    { key: 'back', t: 'Back button', of: [10, 15, 30, 60], word: (v) => v + ' seconds' },
+    { key: 'fwd', t: 'Forward button', of: [10, 15, 30, 60], word: (v) => v + ' seconds' },
+    { key: 'speed', t: 'Speed', word: (v) => v + '×', go: () => speedSheet() },
+    { key: 'soft', t: 'Step back after a pause', s: 'The longer the pause, the further: 5 to 30 seconds.' },
+    { key: 'fade', g: 1, t: 'Gets quieter', s: 'Less and less over the last minutes.', of: [1, 2, 3, 5, 10], word: (v) => window.Catfin.plural(v, 'minute') },
+    ...(N ? [{ key: 'shake', g: 1, t: 'Shake to start it over', s: 'Also with the screen off, and up to three minutes after it stopped.' }] : []),
+    { key: 'again', g: 1, t: 'Play starts it over', s: 'Within ten minutes of it stopping.' },
+    { key: 'ask', g: 1, t: 'Ask where to go on', s: 'The next time you play.' },
+    { key: 'awake', g: 1, t: 'You fall asleep after', s: 'Counted from setting the timer: the first spot it offers.', of: [5, 10, 15, 20, 30], word: (v) => v + ' minutes' },
   ];
-  const rowsHtml = () => ROWS.map((r) => '<button class="switchrow" data-bs="' + r.key + '"' + (r.word ? '' : ' role="switch" aria-checked="' + set[r.key] + '"') + '><span class="grow"><b>' + esc(r.t) + '</b><small>' + esc(r.s) + '</small></span>' +
-    (r.word ? '<span class="val">' + r.word(set[r.key]) + '</span>' : '<i class="switch"></i>') + '</button>').join('');
-  const settings = () => '<div class="bset">' + rowsHtml() + '</div>';
-  function drawSettings() { document.querySelectorAll('.bset').forEach((n) => { n.innerHTML = rowsHtml(); }); }
+  const rowsHtml = (g) => ROWS.filter((r) => (r.g || 0) === g).map((r) => window.Catfin.setRow('data-bs="' + r.key + '"', r.t, r.s, r.word ? r.word(set[r.key]) : set[r.key])).join('');
+  const settings = () => '<div class="sets bset" data-g="0">' + rowsHtml(0) + '</div><h2>Sleep timer</h2><div class="sets bset" data-g="1">' + rowsHtml(1) + '</div>';
+  function drawSettings() { document.querySelectorAll('.bset').forEach((n) => { n.innerHTML = rowsHtml(Number(n.dataset.g)); }); }
   function wireSettings(root, close) {  // `close`: the sheet it sits in, put away before the next one opens
-    root.querySelector('.bset').addEventListener('click', (e) => {
+    root.querySelectorAll('.bset').forEach((n) => n.addEventListener('click', (e) => {
       const x = e.target.closest('[data-bs]'), r = x && ROWS.find((k) => k.key === x.dataset.bs);
       if (!r) return;
       if (!r.word) return keep({ [r.key]: !set[r.key] });
       if (close) close();
       if (r.go) return r.go();
       choose(r.t, r.of.map((v) => ({ t: r.word(v), on: set[r.key] === v, go: () => { keep({ [r.key]: v }); paint(); } })), r.s);
-    });
+    }));
   }
   function addMark() {
     const t = now(), c = b.chapters[chapterAt(b, t)], op = mark(b, { id: newId(), position: t, note: '', made_at: Date.now() / 1000 });
@@ -729,8 +773,17 @@ window.Books = (() => {
   // the page changed: the room's colour only in the room, the small bar only outside the player
   function moved(inRoom) {
     document.body.classList.toggle('room', inRoom);
+    bars();
     paintBar();
   }
 
-  return { settings, wireSettings, page, bookPage, listen, homeStrip, pause, moved, repaintDownload, sendMarks, _el: el };
+  // the app's player may have played on without a page: take up what is open, and where every book is by now
+  function wake() {
+    if (!N) return;
+    for (const [id, [pos, dur]] of Object.entries(N.places())) window.Offline.savePosition(id, pos, dur, pos >= dur - BOOK_END);
+    N.listen(took);
+    took(N.settings(set));
+  }
+
+  return { wake, settings, wireSettings, page, bookPage, listen, homeStrip, pause, moved, repaintDownload, sendMarks, _el: el };
 })();
