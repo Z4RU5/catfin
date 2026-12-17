@@ -66,8 +66,9 @@ def set_on(data, user, show_id, on):
 
 
 def _episodes(show_id):
-    """The show's episodes in watching order, specials (season 0) last."""
-    return [r["id"] for r in db.rows("""SELECT id FROM items WHERE parent_id=? AND kind='episode' AND missing=0
+    """The show's episodes in watching order, specials (season 0) last; also those whose files are gone, as watched ones
+    that were deleted still say how far the show was watched."""
+    return [r["id"] for r in db.rows("""SELECT id FROM items WHERE parent_id=? AND kind='episode'
                                         ORDER BY season=0, season, episode""", (show_id,))]
 
 
@@ -82,7 +83,7 @@ def ahead_of(user, show_id, n):
     eps = _episodes(show_id)
     st = _states(user, eps)
     last = max((i for i, e in enumerate(eps) if st.get(e) and st[e]["watched"]), default=-1)
-    return [e for e in eps[last + 1:] if not (st.get(e) and st[e]["watched"])][:n]
+    return [e for e in eps[last + 1:] if not (st.get(e) and st[e]["watched"]) and drive.where(e) != "gone"][:n]
 
 
 def _done_with(s, after, now):

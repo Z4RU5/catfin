@@ -1,5 +1,6 @@
 """Per-person state: where you are in each episode or film, what you've watched, your own ratings; and the views the
 app shows (home with Continue watching, a show, one item with its next and previous episode)."""
+import hashlib
 import json
 import time
 
@@ -13,6 +14,7 @@ import segments
 WATCHED_AT = 0.90     # this share of the duration counts as watched
 BOOK_END = 90         # an audiobook counts as finished this many seconds before its end (a tenth of one is hours)
 MIN_RESUME = 30       # seconds: less than this isn't worth resuming
+NEW_DAYS = 7          # this long after it arrived a title stands near the front of its row
 
 
 def place(user, iid):
@@ -154,7 +156,8 @@ def title_of(it):
 def _brief(user, it):
     st = place(user, it["id"]) or {}
     f = main_file(it["id"]) or {}
-    d = db.row("SELECT duration, size FROM drive_files WHERE item_id=? AND role='video' AND present=1 ORDER BY size DESC", (it["id"],)) or {}
+    d = db.row("""SELECT duration, size FROM drive_files WHERE item_id=? AND role='video'
+                  ORDER BY present DESC, size DESC""", (it["id"],)) or {}  # (a file that is gone still tells the length)
     where = drive.where(it["id"])
     out = {"id": it["id"], "kind": it["kind"], "title": title_of(it), "season": it["season"], "episode": it["episode"],
            "episode_title": it["episode_title"], "year": it["year"], "stereo": it["stereo"],
@@ -169,17 +172,26 @@ def _brief(user, it):
     return out
 
 
-def episodes(show_id):
-    return db.rows("SELECT * FROM items WHERE parent_id=? AND kind='episode' AND missing=0 ORDER BY season, episode", (show_id,))
+def touched(user):
+    """Everything this person watched or is in the middle of: {item id: when last}."""
+    return {r["item_id"]: r["at"] or 0 for r in db.rows("""SELECT item_id, COALESCE(watched_at, updated_at) AS at FROM state
+              WHERE user=? AND (watched=1 OR position>?)""", (user, MIN_RESUME))}
+
+
+def episodes(show_id, seen):
+    """A show's episodes. Once some of it was watched (`seen`: touched()), the ones whose files are gone stay in the list,
+    so deleting what was watched changes nothing about how far the show is."""
+    eps = db.rows("SELECT * FROM items WHERE parent_id=? AND kind='episode' ORDER BY season, episode", (show_id,))
+    return eps if any(e["id"] in seen for e in eps) else [e for e in eps if not e["missing"]]
 
 
 def neighbours(it):
-    """(previous, next) episode ids of an episode, None for a film or at either end."""
+    """(previous, next) episode ids of an episode, None for a film or at either end. Ones whose files are gone are passed over."""
     if it["kind"] != "episode":
         return None, None
-    eps = [e["id"] for e in episodes(it["parent_id"])]
-    if it["id"] not in eps:
-        return None, None
+    eps = db.rows("""SELECT id FROM items WHERE parent_id=? AND kind='episode' AND (missing=0 OR id=?)
+                     ORDER BY season, episode""", (it["parent_id"], it["id"]))
+    eps = [e["id"] for e in eps]
     i = eps.index(it["id"])
     return (eps[i - 1] if i > 0 else None), (eps[i + 1] if i + 1 < len(eps) else None)
 
@@ -203,55 +215,80 @@ def show_view(user, sid):
     show = item(sid)
     if not show or show["kind"] != "show":
         return None
-    eps = [_brief(user, e) for e in episodes(sid)]
+    eps = [_brief(user, e) for e in episodes(sid, touched(user))]
+    if not eps:
+        return None
     seasons = {}
     for e in eps:
         seasons.setdefault(e["season"], []).append(e)
     up = _up_next(eps)
     return {**info(show), "id": sid, "kind": "show", "title": title_of(show), "rating": rating(user, sid),
             "watched": sum(e["watched"] for e in eps), "total": len(eps),
-            "on_server": sum(e["where"] == "server" for e in eps), "drive_connected": drive.connected(),
+            "gone": all(e["where"] == "gone" for e in eps), "on_server": sum(e["where"] == "server" for e in eps), "drive_connected": drive.connected(),
             "drive_rate": drive.rate(), "keep_ready": keep.is_on(sid), "keep": dict(zip(("ahead", "after"), keep.settings())),
             "seasons": [{"season": s, "episodes": seasons[s]} for s in sorted(seasons)],
             "up_next": up["id"] if up else None}
 
 
 def _up_next(eps):
-    """The episode to play for a show: one in progress, else the first unwatched after the last watched, else the first."""
-    started = [e for e in eps if not e["watched"] and e["position"] > MIN_RESUME]
+    """The episode to play for a show: one in progress, else the first unwatched after the last watched, else the first.
+    Never one whose file is gone, but a watched one that is gone still counts as the last watched."""
+    here = [e for e in eps if not e["watched"] and e["where"] != "gone"]
+    started = [e for e in here if e["position"] > MIN_RESUME]
     if started:
         return max(started, key=lambda e: e["updated_at"] or 0)
     last = max((i for i, e in enumerate(eps) if e["watched"]), default=-1, key=lambda i: (eps[i]["updated_at"] or 0, i))
-    for e in eps[last + 1:]:
-        if not e["watched"]:
-            return e
-    return next((e for e in eps if not e["watched"]), None)
+    return next((e for e in eps[last + 1:] if e in here), None) or next(iter(here), None)
+
+
+def _day():
+    return int(time.time() // 86400)
+
+
+def _row_order(iid, at, ready, added):
+    """Where a title stands in its row: what you have started (the latest first), what is ready to watch, what is new, then
+    the rest. All but the first are shuffled, anew every day and the same all day."""
+    if at:
+        return 0, -at, ""
+    return (1 if ready else 2 if db.now() - added < NEW_DAYS * 86400 else 3), 0, hashlib.sha1(("%d %s" % (_day(), iid)).encode()).hexdigest()
 
 
 def home(user):
-    shows, films, cont = [], [], []
-    for s in db.rows("SELECT * FROM items WHERE kind='show' AND missing=0 ORDER BY sort_title"):
-        eps = [_brief(user, e) for e in episodes(s["id"])]
-        if not eps:
+    """The rows. What was watched to the end has a row of its own, and so has what was stopped partway and is gone from
+    the drive; both keep their page. What is gone and was never started isn't shown."""
+    seen, cont = touched(user), []
+    rows = {"shows": [], "films": [], "watched": [], "stopped": []}
+
+    def put(x, finished, at, added):
+        row = "watched" if finished else "stopped" if x["gone"] else x["kind"] + "s"
+        ready = x["on_server"] if x["kind"] == "show" else x["playable"]
+        rows[row].append((_row_order(x["id"], at, ready, added), x))
+
+    for s in db.rows("SELECT * FROM items WHERE kind='show'"):
+        its = episodes(s["id"], seen)
+        if not its:
             continue
+        eps = [_brief(user, e) for e in its]
         watched = sum(e["watched"] for e in eps)
-        shows.append({**info(s), "id": s["id"], "kind": "show", "title": title_of(s), "watched": watched, "total": len(eps),
-                      "on_server": sum(e["where"] == "server" for e in eps), "busy": any(e["where"] in ("copying", "queued") for e in eps),
-                      "seasons": sorted({e["season"] for e in eps}), "rating": rating(user, s["id"])})
-        touched = [e for e in eps if e["updated_at"]]
-        if not touched:
-            continue
-        latest = max(e["updated_at"] for e in touched)
+        put({**info(s), "id": s["id"], "kind": "show", "title": title_of(s), "watched": watched, "total": len(eps),
+             "on_server": sum(e["where"] == "server" for e in eps), "busy": any(e["where"] in ("copying", "queued") for e in eps),
+             "gone": all(e["where"] == "gone" for e in eps), "seasons": sorted({e["season"] for e in eps}), "rating": rating(user, s["id"])},
+            watched == len(eps), max((seen[e["id"]] for e in eps if e["id"] in seen), default=0), max(e["added_at"] for e in its))
         up = _up_next(eps)
         if up and (up["position"] > MIN_RESUME or watched):
-            cont.append(dict(up, show={"id": s["id"], "title": title_of(s), "art": info(s)["art"], "summary": info(s)["summary"]}, sort=latest))
-    for f in db.rows("SELECT * FROM items WHERE kind='film' AND missing=0 ORDER BY sort_title"):
+            cont.append(dict(up, show={"id": s["id"], "title": title_of(s), "art": info(s)["art"], "summary": info(s)["summary"]},
+                             sort=max(e["updated_at"] or 0 for e in eps)))
+    for f in db.rows("SELECT * FROM items WHERE kind='film'"):
+        if f["missing"] and f["id"] not in seen:
+            continue
         b = _brief(user, f)
-        films.append(b)
-        if not b["watched"] and b["position"] > MIN_RESUME:
+        b["gone"] = b["where"] == "gone"
+        put(b, b["watched"], seen.get(f["id"], 0), f["added_at"])
+        if not b["watched"] and not b["gone"] and b["position"] > MIN_RESUME:
             cont.append(dict(b, sort=b["updated_at"] or 0))
     cont.sort(key=lambda c: -c.pop("sort"))
-    return {"hero": _hero(cont, shows, films), "continue": cont[:20], "shows": shows, "films": films, "drive": drive.status()}
+    rows = {k: [x for _, x in sorted(v, key=lambda r: r[0])] for k, v in rows.items()}
+    return {"hero": _hero(cont, rows["shows"], rows["films"]), "continue": cont[:20], **rows, "drive": drive.status()}
 
 
 def _hero(cont, shows, films):
@@ -261,8 +298,8 @@ def _hero(cont, shows, films):
         art = (c.get("show") or {}).get("art") or c.get("art") or {}
         if art.get("backdrop"):
             return {"from": "continue", "item": c}
-    pool = [x for x in shows + films if x["art"].get("backdrop")]
+    pool = sorted((x for x in shows + films if x["art"].get("backdrop")), key=lambda x: x["id"])
     if not pool:
         return None
-    pick = pool[int(time.time() // 86400) % len(pool)]
+    pick = pool[_day() % len(pool)]
     return {"from": "pick", "item": pick}

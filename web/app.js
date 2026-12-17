@@ -237,7 +237,7 @@ function phoneLater(e) {
 async function toPhone(id) {
   const it = await get('/api/item/' + id);
   if (it.where === 'server' && it.file && ['ok', 'converted'].includes(it.file.status)) { await window.Offline.start(id); return 'now'; }
-  if (it.where === 'gone') throw new Error('This isn’t on ' + esc(HOST) + ' or on the drive any more.');
+  if (it.where === 'gone') throw new Error('This isn’t on the drive any more.');
   if (it.where === 'drive' || it.where === 'failed') await post('/api/get', { item: id });
   window.Offline.want(id);
   return 'later';
@@ -279,7 +279,7 @@ function step(e) {
   const run = d && window.Offline.progress(d.fid);
   if (d && d.state === 'done') return b('data-menu="' + e.id + '"', I('phone'), 'On this ' + THIS, ' have');
   if (d && d.state === 'downloading') { const p = run && run.total ? Math.floor((100 * run.done) / run.total) : 0; return b('data-menu="' + e.id + '"', ring(p), 'Downloading ' + p + '%'); }
-  if (e.where === 'gone') return '<span class="state">No longer there</span>';
+  if (e.where === 'gone') return '<span class="state gone">Not on the drive</span>';
   if (e.where === 'failed') return b('data-get="' + e.id + '"', I('ready'), 'Try again');
   if (e.where === 'drive') return b('data-get="' + e.id + '"', I('ready'), 'Get ready');
   return canDownload(e) ? b('data-phone="' + e.id + '"', I('download'), 'Download') : '';
@@ -375,21 +375,22 @@ async function home() {
     }
     h += '</div></section>';
   }
-  const posters = (list, kind) => list.map((x) => {
-    const away = kind === 'show' ? x.on_server === 0 : !playable(x);
-    const coming = kind === 'show' ? x.busy : preparing(x);
-    const meta = coming ? (coming.word || 'Getting ready') : away ? 'Not ready yet'
-      : kind === 'show' ? (x.watched === x.total ? 'Watched' : seasonsHere(x.seasons))
-        : [x.year || x.first_year, x.stereo ? '3D' : ''].filter(Boolean).join(' · ');
-    const done = kind === 'show' ? x.total && x.watched === x.total : x.watched;
-    return '<a class="card' + (away ? ' away' : '') + '" href="#/' + kind + '/' + x.id + '"><div class="img">' +
-      (x.art.poster ? img(x.art.poster, x.title) : '<div class="noart">' + esc(x.title) + '</div>') +
-      (done ? '<span class="done">' + I('check') + '</span>' : '') + '</div>' +
-      '<div class="name">' + esc(x.title) + '</div><div class="meta">' + esc(meta) + '</div></a>';
+  // `past`: the rows of what was watched, where not being ready is nothing to point out, and your rating shows
+  const posters = (list, past) => list.map((x) => {
+    const isShow = x.kind === 'show', gone = x.gone && !onPhone(x.id);
+    const away = past ? gone : isShow ? x.on_server === 0 : !playable(x);
+    const coming = isShow ? x.busy : preparing(x);
+    const meta = gone ? 'Not on the drive' : coming ? (coming.word || 'Getting ready') : away ? 'Not ready yet'
+      : isShow ? seasonsHere(x.seasons) : [x.year || x.first_year, x.stereo ? '3D' : ''].filter(Boolean).join(' · ');
+    return '<a class="card' + (away ? ' away' : '') + '" href="#/' + x.kind + '/' + x.id + '"><div class="img">' +
+      (x.art.poster ? img(x.art.poster, x.title) : '<div class="noart">' + esc(x.title) + '</div>') + '</div>' +
+      '<div class="name">' + esc(x.title) + '</div><div class="meta">' +
+      (past && x.rating ? '<span class="yours">' + I('star') + x.rating / 2 + '</span>' : '') + esc(meta) + '</div></a>';
   }).join('');
-  if (d.shows.length) h += '<section class="shelf"><h2>Series</h2><div class="strip">' + posters(d.shows, 'show') + '</div></section>';
-  if (d.films.length) h += '<section class="shelf"><h2>Films</h2><div class="strip">' + posters(d.films, 'film') + '</div></section>';
-  if (!d.shows.length && !d.films.length) h += '<div class="page"><p class="empty">Nothing here yet. Plug the drive into ' + esc(HOST) + ', and what’s on it shows up here.</p></div>';
+  const shelf = (name, list, past, cls = '') => list.length ? '<section class="shelf' + cls + '"><h2>' + name + '</h2><div class="strip">' + posters(list, past) + '</div></section>' : '';
+  h += shelf('Series', d.shows) + shelf('Films', d.films) + shelf('Watched', d.watched, true) +
+    shelf('Not finished', d.stopped, true, d.watched.length ? ' sub' : '');
+  if (!['shows', 'films', 'watched', 'stopped'].some((k) => d[k].length)) h += '<div class="page"><p class="empty">Nothing here yet. Plug the drive into ' + esc(HOST) + ', and what’s on it shows up here.</p></div>';
   draw(h);
   paint(view);
 }
@@ -442,13 +443,13 @@ function renderShow(d) {
   let h = hero(d, {
     facts: facts(d, [seasonsHere(seasons), d.network]),
     buttons: upEp ? mainButton(upEp, epLabel(upEp)) : '',
-    after: '<div class="row-actions">' + stars(id, d.rating) + '</div>' + (upEp ? lineFor(upEp) : ''),
+    after: '<div class="row-actions">' + stars(id, d.rating) + '</div>' + (d.gone ? '<p class="under-btn">' + GONE + '</p>' : upEp ? lineFor(upEp) : ''),
     fallback: upEp ? stillOf(upEp) : null,
   });
   h += '<div class="page under">';
   // The next episodes ready without asking: they come by themselves, watched ones go again later (Settings)
   const after = { now: 'Watched ones are cleared once you’ve finished them.', day: 'Watched ones are cleared a day later.', week: 'Watched ones are cleared a week later.', never: 'Watched ones stay.' }[d.keep.after];
-  h += '<button class="switchrow" role="switch" data-keep="' + id + '" aria-checked="' + !!d.keep_ready + '"><span class="grow"><b>Always have the next ' + d.keep.ahead + ' episodes ready</b>' +
+  if (!d.gone) h += '<button class="switchrow" role="switch" data-keep="' + id + '" aria-checked="' + !!d.keep_ready + '"><span class="grow"><b>Always have the next ' + d.keep.ahead + ' episodes ready</b>' +
     '<small>' + after + '</small></span><span class="switch"></span></button>';
   const on = picking && picking.show === id;
   // the seasons, and on the same line the way into Select mode (several episodes at once) and what a whole season can be
@@ -458,7 +459,7 @@ function renderShow(d) {
       : '<button class="act" data-pick-start="' + id + '">Select</button><button class="iconbtn" data-season-menu aria-label="More for ' + label + '">' + I('more') + '</button>') + '</div>';
   h += '<div class="seasonline">' + (on
     ? '<button class="act" data-pick-all="' + eps.map((e) => e.id).join(',') + '">Select ' + label + '</button>'
-    : '<span>' + (eps.every(playable) ? 'All ready to watch' : eps.filter(playable).length + ' of ' + eps.length + ' ready to watch') + '</span>' +
+    : '<span>' + (eps.every((e) => e.where === 'gone' && !onPhone(e.id)) ? 'Not on the drive' : eps.every(playable) ? 'All ready to watch' : eps.filter(playable).length + ' of ' + eps.length + ' ready to watch') + '</span>' +
       (away.length ? '<button class="act" data-get="' + id + '" data-s="' + sel + '">' + I('ready') + '<span>Get ' + (away.length === eps.length ? 'all' : 'the other ' + away.length) + ' ready</span><small>' + sizes(away) + '</small></button>' : '')) + '</div>';
   h += '<ul class="eps' + (on ? ' picking' : '') + '">';
   for (const e of eps) {
@@ -494,8 +495,9 @@ function mainButton(e, which = '') {
   if (coming) return '<button class="btn" data-menu="' + e.id + '" data-busy="' + e.id + '">' + ring(coming.p) + '<span>' + coming.word + '</span></button>';
   return notReady(e) ? '<button class="btn main" data-get="' + e.id + '">' + I('ready') + 'Get' + (w || ' it') + ' ready</button>' : '';
 }
+const GONE = 'Not on the drive any more. What you watched is kept, and it goes on from there if the files come back.';
 function lineFor(e) {
-  const s = e.where === 'gone' ? 'This isn’t in the collection any more.'
+  const s = e.where === 'gone' ? (onPhone(e.id) ? '' : GONE)
     : e.where === 'failed' ? 'Couldn’t copy it from the drive' + (e.copy && e.copy.message ? ': ' + e.copy.message : '.')
       : e.where === 'drive' ? (driveOn ? (waitFor(e.size) ? 'Takes ' + waitFor(e.size) + '.' : 'Takes a few minutes.') : 'Starts once the drive is plugged into ' + HOST + '.') + ' Then it plays on all your devices.'
         : e.where === 'queued' && !driveOn ? 'It gets ready once the drive is plugged into ' + HOST + '.'

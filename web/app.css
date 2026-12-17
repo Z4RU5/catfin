@@ -106,6 +106,8 @@ h2 { font-size: 17px; font-weight: 700; letter-spacing: -.01em; margin: 34px 0 1
 /* ---------- rows of cards */
 .shelf { margin-top: 30px; }
 .shelf h2 { margin: 0 0 12px; padding: 0 var(--pad); }
+.shelf.sub { margin-top: 20px; }
+.shelf.sub h2 { font-size: 15px; color: var(--dim); }
 .strip { display: flex; gap: 10px; overflow-x: auto; padding: 0 var(--pad) 8px; scroll-snap-type: x proximity; scroll-padding: 0 var(--pad);
   scrollbar-width: none; }
 .strip::-webkit-scrollbar { display: none; }
@@ -118,8 +120,8 @@ h2 { font-size: 17px; font-weight: 700; letter-spacing: -.01em; margin: 34px 0 1
 .card .name { margin-top: 8px; font-size: 13.5px; font-weight: 600; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card .meta { font-size: 12.5px; color: var(--dim); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card .badge { position: absolute; top: 7px; left: 7px; }
-.card .done { position: absolute; top: 7px; right: 7px; width: 22px; height: 22px; border-radius: 50%; background: #000a; display: grid; place-items: center; color: var(--ok); }
-.card .done .i { width: 14px; height: 14px; stroke-width: 3; }
+.card .yours { margin-right: 7px; }
+.card .yours .i { width: 12px; height: 12px; margin-right: 3px; vertical-align: -1px; color: #f5c518; }
 .card.away .img img { opacity: .6; }
 .card .noart { position: absolute; inset: 0; display: flex; align-items: flex-end; padding: 12px; font-weight: 750; font-size: 16px; line-height: 1.15;
   letter-spacing: -.01em; background: var(--s2); color: #d4d4d8; }
@@ -180,6 +182,7 @@ h2 { font-size: 17px; font-weight: 700; letter-spacing: -.01em; margin: 34px 0 1
 .ep.away .thumb img { opacity: .55; }
 .ep .state { font-size: 12.5px; color: var(--warn); font-weight: 600; margin-right: 6px; white-space: nowrap; }
 .ep .state.red { color: var(--red); }
+.ep .state.gone { color: var(--dim); font-weight: 500; }
 @media (max-width: 600px) {
   .ep { grid-template-columns: 132px minmax(0, 1fr); gap: 8px 12px; }
   .ep .thumb { grid-row: auto; }

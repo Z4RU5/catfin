@@ -255,6 +255,86 @@ class Data(unittest.TestCase):
         state.set_watched("me", show, True)
         self.assertEqual(state.show_view("me", show)["watched"], 3)
 
+    def titles(self, row):
+        return [x["title"] for x in state.home("me")[row]]
+
+    def test_watched_and_gone(self):
+        """Deleting what was watched keeps it: the counts, the rows and the place; and it goes on when the files return."""
+        paths = [self.put("Show.S01/Show.S01E0%d.mkv" % i) for i in range(1, 7)]
+        film = self.put("Great.Film.2014.1080p.mkv")
+        never = self.put("Never.Started.2015.mkv")
+        library.scan(self.data, do_probe=False)
+        show, ep = library.item_id("show:show"), [library.item_id("ep:show|s01e%03d" % i) for i in range(1, 7)]
+        for e in ep[:3]:
+            state.set_watched("me", e, True)
+        state.save_progress("me", library.item_id("film:great film|2014"), 1000, 6000)
+
+        for p in paths[:3] + [never]:  # the watched episodes go: still 3 of 6, and the 4th is still next
+            os.remove(p)
+        library.scan(self.data, do_probe=False)
+        h = state.home("me")
+        self.assertEqual([(s["watched"], s["total"], s["gone"]) for s in h["shows"]], [(3, 6, False)])
+        self.assertEqual(h["continue"][0]["title"] if h["continue"][0]["kind"] == "episode" else h["continue"][1]["title"], "Show S1 E4")
+        self.assertEqual(self.titles("films"), ["Great Film"])  # what was never started is no longer shown
+        self.assertEqual(state.item_view("me", ep[3])["prev"], None)  # nothing to play before it
+        self.assertEqual(keep.ahead_of("me", show, 2), ep[3:5])
+
+        for p in paths[3:] + [film]:  # everything goes
+            os.remove(p)
+        library.scan(self.data, do_probe=False)
+        h = state.home("me")
+        self.assertEqual((h["shows"], h["films"], h["continue"], h["watched"]), ([], [], [], []))
+        self.assertEqual(sorted(self.titles("stopped")), ["Great Film", "Show"])
+        v = state.show_view("me", show)
+        self.assertEqual((v["gone"], v["watched"], v["total"], v["up_next"]), (True, 3, 6, None))
+        self.assertEqual(keep.ahead_of("me", show, 2), [])
+
+        for i in range(1, 7):  # other releases come back
+            self.put("show s01e%02d 720p web.mkv" % i)
+        self.put("Great.Film.1080p.mkv")  # without its year
+        library.scan(self.data, do_probe=False)
+        h = state.home("me")
+        self.assertEqual([(f["position"], f["year"]) for f in h["films"]], [(1000, 2014)])
+        self.assertEqual(state.show_view("me", show)["up_next"], ep[3])
+        self.assertEqual(h["stopped"], [])
+        state.set_watched("me", show, True)
+        self.assertEqual((self.titles("shows"), self.titles("watched")), ([], ["show"]))
+
+    def test_film_with_and_without_year(self):
+        def films():
+            return db.rows("SELECT key, missing FROM items WHERE kind='film' ORDER BY key")
+        a = self.put("Great.Film.1080p.mkv")
+        library.scan(self.data, do_probe=False)
+        db.run("UPDATE items SET meta_json=?", (json.dumps({"year": 2014}),))
+        os.remove(a)
+        b = self.put("Great.Film.2014.1080p.mkv")  # the same film, now with its year
+        for _ in range(2):  # and it stays so at the next scan
+            library.scan(self.data, do_probe=False)
+            self.assertEqual(films(), [{"key": "film:great film|", "missing": 0}])
+        os.remove(b)
+        self.put("Great.Film.1951.1080p.mkv")  # an older film of the same name is another one
+        library.scan(self.data, do_probe=False)
+        self.assertEqual(films(), [{"key": "film:great film|", "missing": 1}, {"key": "film:great film|1951", "missing": 0}])
+
+    def test_row_order(self):
+        for n in range(8):
+            self.put("Film.%s.2020.mkv" % "ABCDEFGH"[n])
+        library.scan(self.data, do_probe=False)
+        ids = {t: library.item_id("film:film %s|2020" % t.lower()) for t in "ABCDEFGH"}
+        db.run("UPDATE items SET added_at=?", (db.now() - 30 * 86400,))
+        db.run("UPDATE items SET added_at=? WHERE id=?", (db.now(), ids["G"]))
+        db.run("UPDATE files SET status='ok' WHERE item_id IN (?,?)", (ids["C"], ids["F"]))
+        state.save_progress("me", ids["H"], 50, 100)
+        from unittest import mock
+        orders = []
+        for day in range(20000, 20005):
+            with mock.patch.object(state, "_day", lambda: day):
+                orders.append(self.titles("films"))
+                self.assertEqual(orders[-1], self.titles("films"))  # the same all day
+        for o in orders:  # started, ready, new, the rest
+            self.assertEqual((o[0], set(o[1:3]), o[3]), ("Film H", {"Film C", "Film F"}, "Film G"))
+        self.assertGreater(len({tuple(o) for o in orders}), 1)
+
     def test_newest_place_wins(self):
         """A phone left open in the background must not drag the place back to where it was before the computer."""
         self.put("Film.2020/Film.2020.mkv")

@@ -524,7 +524,9 @@ def run(data, force_ids=(), everything=False):
     if os.path.exists(req):
         os.remove(req)
     force_ids = set(force_ids)
-    for it in db.rows("SELECT * FROM items WHERE kind IN ('show','film','book') AND missing=0 ORDER BY added_at"):
+    # (also what is gone but was started: it keeps its place on Home, so it gets its picture too)
+    for it in db.rows("""SELECT * FROM items WHERE kind IN ('show','film','book') AND (missing=0 OR id IN
+                         (SELECT COALESCE(i.parent_id, i.id) FROM state s JOIN items i ON i.id=s.item_id)) ORDER BY added_at"""):
         if not (everything or due(it, force_ids)):
             continue
         try:

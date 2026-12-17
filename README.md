@@ -39,6 +39,11 @@ Android there is also a small app around it, which your own server hands out. No
   either ready to watch or not yet: "Get ready" copies a film, an episode or a season onto the server (resumable if the
   plug is pulled) and says how long it takes; "Free up space" takes that copy away again. "Always have the next 3
   episodes ready" does it by itself for a series. The drive is never written to.
+- **What you watched is kept, also after you delete the files.** Finished series and films move to a Watched row, with your
+  rating. Delete the files and the title keeps its page, ticks and place ("Not on the drive"); put them back, in any
+  release, and it goes on where you were. Only what you never started disappears with its files.
+- **Rows that change.** What you have started comes first, then what is ready to watch, then what is new; the rest is
+  shuffled once a day and stays the same within the day.
 - **Downloads to the phone**, to watch offline; the place you reach offline is sent back when you are online again.
 - **Audiobooks, in a room of their own.** The Books page takes its colour from the cover of the book you are in, and shows
   where you are: the whole book as a line with a piece for every chapter, each as long as the chapter. The player has skips

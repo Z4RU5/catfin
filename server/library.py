@@ -1,5 +1,6 @@
 """Scanning the library folder into the database. Items are keyed by what they are (show + season + episode, film +
 year), not by path, so renaming or converting a file keeps its position, tick and rating."""
+import json
 import os
 import threading
 
@@ -29,15 +30,34 @@ def _upsert_item(kind, key, title, parent_id=None, season=None, episode=None, ep
               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)
               ON CONFLICT(id) DO UPDATE SET title=excluded.title, sort_title=excluded.sort_title, parent_id=excluded.parent_id,
                 season=excluded.season, episode=excluded.episode,
-                episode_title=COALESCE(excluded.episode_title, items.episode_title), year=excluded.year,
-                stereo=COALESCE(excluded.stereo, items.stereo), missing=0""",
+                episode_title=COALESCE(excluded.episode_title, items.episode_title), year=COALESCE(excluded.year, items.year),
+                stereo=COALESCE(excluded.stereo, items.stereo),
+                added_at=CASE WHEN items.missing=1 THEN excluded.added_at ELSE items.added_at END, missing=0""",
            (iid, kind, parent_id, key, title, sort, season, episode, episode_title, year, stereo, db.now()))
     return iid
 
 
+def _film_key(title, year):
+    """A film's key. One release names the year and another leaves it out: the film known under the other key is still
+    the same one, with its place, tick and rating, so its key is used when there is no doubt which film is meant."""
+    top = "film:%s|" % names.norm(title)
+    key = top + str(year or "")
+    if db.row("SELECT 1 FROM items WHERE key=?", (key,)):
+        return key
+    known = db.rows("SELECT key, year, missing, meta_json FROM items WHERE kind='film' AND substr(key, 1, ?)=?", (len(top), top))
+    if not year:  # the only film of that name
+        return known[0]["key"] if len(known) == 1 else key
+    for k in known:
+        if k["key"] == top:  # known without a year: the film database's year decides; without one, only a film that is gone
+            found = k["year"] or json.loads(k["meta_json"] or "{}").get("year")
+            if abs(found - year) <= 1 if found else k["missing"]:
+                return top
+    return key
+
+
 def item_for(info):
     if info["kind"] == "film":
-        return _upsert_item("film", "film:%s|%s" % (names.norm(info["title"]), info["year"] or ""), info["title"],
+        return _upsert_item("film", _film_key(info["title"], info["year"]), info["title"],
                             year=info["year"], stereo=info["stereo"])
     show = _upsert_item("show", "show:" + names.norm(info["show"]), info["show"])
     key = "ep:%s|s%02de%03d" % (names.norm(info["show"]), info["season"], info["episode"])
@@ -127,7 +147,8 @@ def request_meta(data):
 
 
 def update_missing():
-    """An item is missing (hidden) when it is neither on the server nor on the drive's last list. State and ratings stay."""
+    """An item is missing when it is neither on the server nor on the drive's last list. State and ratings stay; state.py
+    still shows it when some of it was watched."""
     db.run("""UPDATE items SET missing = CASE WHEN EXISTS (SELECT 1 FROM files f WHERE f.item_id=items.id AND f.role='video')
               OR EXISTS (SELECT 1 FROM drive_files d WHERE d.item_id=items.id AND d.role='video' AND d.present=1)
               THEN 0 ELSE 1 END WHERE kind IN ('episode','film')""")
