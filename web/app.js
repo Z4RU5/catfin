@@ -50,11 +50,23 @@ function device() {
 const I = (name, cls) => window.icon(name, cls);
 
 class NoNetwork extends Error {}
-async function get(url) {
+// (a network that takes the question and never answers, as bad Wi-Fi does, counts as none after `ms`)
+async function get(url, ms = 12000) {
   let r;
-  try { r = await fetch(url, { cache: 'no-store' }); } catch (e) { throw new NoNetwork('offline'); }
-  if (!r.ok) throw new Error(r.status === 403 ? 'Not allowed: Catfin is for its owner, over Tailscale.' : 'Error ' + r.status);
-  return r.json();
+  try {
+    r = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(ms) });
+    if (r.ok) return await r.json();
+  } catch (e) { throw new NoNetwork('offline'); }
+  throw new Error(r.status === 403 ? 'Not allowed: Catfin is for its owner, over Tailscale.' : 'Error ' + r.status);
+}
+// For what plays from this device anyway: the server gets a moment to answer, then it goes on as without a network.
+// `late` is given an answer that comes after that.
+function soon(answer, late, ms = 2500) {
+  return new Promise((ok, no) => {
+    let over = false;
+    const t = setTimeout(() => { over = true; no(new NoNetwork('slow')); }, ms);
+    answer.then((r) => { clearTimeout(t); if (over) late(r); else ok(r); }, (e) => { clearTimeout(t); no(e); });
+  });
 }
 // The same for a page: an answer that comes after you have gone on to another page is not drawn over it
 async function load(url) {
@@ -65,7 +77,7 @@ async function load(url) {
 async function post(url, body, keepalive = false) {
   let r;
   try {
-    r = await fetch(url, { method: 'POST', keepalive, cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-Catfin': '1' }, body: JSON.stringify(body) });
+    r = await fetch(url, { method: 'POST', keepalive, cache: 'no-store', signal: AbortSignal.timeout(30000), headers: { 'Content-Type': 'application/json', 'X-Catfin': '1' }, body: JSON.stringify(body) });
   } catch (e) { throw new NoNetwork('offline'); }
   if (!r.ok) throw new Error('Error ' + r.status);
   return r.json();
@@ -352,6 +364,13 @@ function errorView(e) {
   draw('<div class="page"><p class="empty">' + esc(e instanceof NoNetwork ? 'No connection to ' + esc(HOST) + ', and nothing downloaded on this device.' : e.message || e) + '</p></div>');
   document.body.classList.remove('listening');  // (the player that couldn't open hides the tabs: back they come)
 }
+// No connection: the page that was asked for comes by itself once the server answers again
+function retry(hash) {
+  poll(hash, async () => {
+    try { await get('/api/prefs', 6000); } catch (e) { if (e instanceof NoNetwork) return retry(hash); }
+    if (!document.querySelector('.sheet-wrap')) route(); else retry(hash);
+  }, 5000);
+}
 
 // ---------- the big picture
 function hero(x, opts) {
@@ -365,8 +384,18 @@ function hero(x, opts) {
 }
 
 // ---------- views
+// Catfin opens with Home as it was the last time, at once, and puts the new one in its place when the server has answered
+const LAST_HOME = 'catfin.home';
 async function home() {
-  const d = await load('/api/home');
+  let old = null;
+  if (drawn === null && navigator.onLine) {
+    try { old = localStorage.getItem(LAST_HOME); if (old) { drawHome(JSON.parse(old)); topBar(); } } catch (_) { old = null; }
+  }
+  const d = await load('/api/home'), now = JSON.stringify(d);
+  try { localStorage.setItem(LAST_HOME, now); } catch (_) { /* full or blocked */ }
+  if (now !== old || $('#slow')) drawHome(d);
+}
+function drawHome(d) {
   driveOn = d.drive.connected;
   let h = '';
   const hx = d.hero && d.hero.item;
@@ -650,11 +679,13 @@ async function driveView() {
   poll('#/drive', driveView, 2000);
 }
 
+// `offline`: true, or 'slow' while the server has not answered yet
 async function downloads(offline = false) {
   const list = Object.values(window.Offline.all()).sort((a, b) => (a.show ? a.show.title : a.title).localeCompare(b.show ? b.show.title : b.title) || (a.season - b.season) || (a.episode - b.episode));
   const at = location.hash, sp = await window.Offline.space().catch(() => ({}));
   if (location.hash !== at) return;
-  let h = '<div class="page"><h1>Downloads</h1>' + (offline ? '<div class="note">' + I('phone') + '<span class="grow"><b>Offline.</b> No connection to ' + esc(HOST) + ': here is what this device has.</span></div>' : '') +
+  let h = '<div class="page"><h1>Downloads</h1>' + (offline === 'slow' ? '<div class="note">' + I('phone') + '<span class="grow"><b>Slow connection.</b> Still waiting for ' + esc(HOST) + '. Here is what this device has.</span></div>'
+    : offline ? '<div class="note">' + I('phone') + '<span class="grow"><b>Offline.</b> No connection to ' + esc(HOST) + ': here is what this device has.</span></div>' : '') +
     '<dl class="kv"><dt>On this device</dt><dd>' + bytes(sp.used || 0) + (sp.quota ? ' · room for about ' + bytes(Math.max(0, sp.quota - (sp.usage || 0))) + ' more' : '') + '</dd></dl>';
   if (!window.Offline.supported() && !offline) h += '<p class="setting-note">Downloads need the address to start with https:// (the installed app always does).</p>';
   const waiting = Object.keys(window.Offline.wants()).length;
@@ -878,6 +909,15 @@ function frame() {
 }
 const topBar = frame();
 
+// The first page is taking long: what is on this device is there to play meanwhile
+function slowStart() {
+  if (!Object.keys(window.Offline.all()).length) return;
+  if (drawn === null) downloads('slow').then(topBar);
+  else if (drawn === '#/' && !$('#slow')) {
+    view.insertAdjacentHTML('afterbegin', '<a class="note" id="slow" href="#/downloads">' + I('phone') + '<span class="grow"><b>Slow connection.</b> Still waiting for ' + esc(HOST) + '. See what’s on this device.</span></a>');
+  }
+}
+
 async function route(fresh = false, place = null) {  // `place`: where the page was left ({ y, rows }), when going back to it
   const hash = location.hash || '#/';
   const [, page, id] = hash.split('/');
@@ -887,6 +927,7 @@ async function route(fresh = false, place = null) {  // `place`: where the page 
   if (page === 'play') window.Books.pause();
   document.querySelectorAll('.top nav a, .tabs-bar a').forEach((a) => a.classList.toggle('on', a.getAttribute('href') === section));
   if (page !== 'play') { window.Player.stop(); document.body.classList.remove('playing'); hideToast(); }
+  const first = drawn === null, slow = first && page !== 'play' && setTimeout(() => { if ((location.hash || '#/') === hash) slowStart(); }, 4000);
   try {
     if (!page) await home();
     else if (page === 'show') await show(id);
@@ -900,13 +941,18 @@ async function route(fresh = false, place = null) {  // `place`: where the page 
     else if (page === 'book') await window.Books.bookPage(id);
     else if (page === 'listen') await window.Books.listen(id);
     else location.hash = '#/';
-  } catch (e) { if ((location.hash || '#/') === hash) errorView(e); }
+  } catch (e) {
+    if ((location.hash || '#/') === hash) {
+      errorView(e);
+      if (e instanceof NoNetwork && page !== 'play') retry(location.hash);
+    }
+  } finally { clearTimeout(slow); }
   if ((location.hash || '#/') !== hash) return;  // gone on to another page meanwhile
   if (page !== 'play' && place) {
     putRows(place.rows);
     window.scrollTo(0, place.y);
     requestAnimationFrame(() => window.scrollTo(0, place.y));  // once more after the layout has settled
-  } else if (page !== 'play' && fresh) window.scrollTo(0, 0);
+  } else if (page !== 'play' && fresh && !first) window.scrollTo(0, 0);  // (the first page may have been scrolled already)
   topBar();
   window.Offline.pickUp();  // anything waiting to download that the server has ready by now
 }
@@ -924,7 +970,7 @@ window.Offline.onChange(() => {
   }, 500);
 });
 
-window.Catfin = { get, post, toast, hideToast, esc, clock, bytes, epLabel, device, route, NoNetwork, stillOf, minutes, ask,
+window.Catfin = { get, soon, post, toast, hideToast, esc, clock, bytes, epLabel, device, route, NoNetwork, stillOf, minutes, ask,
   sheet, waitFor: (item) => { driveRate = item.drive_rate || 0; return waitFor(item.size); }, prefs, setPrefs: (p) => { prefsCache = p; }, host: () => HOST,
   load, draw, layer, closeLayers, menu, choose, number, setRow, ring, stars, paint, plural, download, dropDownload, THIS };
 // the server's name from its config (the last one known is used meanwhile, and offline)
@@ -972,6 +1018,18 @@ async function goBack(fallback) {
 window.Catfin.goBack = goBack;
 window.Books.wake();
 route(true);
+// A newer Catfin arrived behind this page (sw.js): loaded at once while nothing has been touched yet, else it is there the next time
+let touched = false;
+['pointerdown', 'keydown', 'wheel'].forEach((t) => window.addEventListener(t, () => { touched = true; }, { capture: true, passive: true }));
+function renew() {
+  if (touched || performance.now() > 20000 || ['#/play', '#/listen'].some((p) => location.hash.startsWith(p))) return;
+  try {
+    if (Date.now() - sessionStorage.getItem('catfin.renewed') < 60000) return;  // (never round and round)
+    sessionStorage.setItem('catfin.renewed', Date.now());
+  } catch (_) { return; }
+  location.reload();
+}
 if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', (e) => { if (e.data && e.data.type === 'new-shell') renew(); });
   navigator.serviceWorker.register(window.Native ? '/sw.js?app=1' : '/sw.js').then(() => { window.Offline.resume(); window.Offline.flush(); window.Books.sendMarks(); }).catch(() => {});
 }

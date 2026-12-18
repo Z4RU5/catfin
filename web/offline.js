@@ -204,6 +204,7 @@ window.Offline = (() => {
     if (before && before.heard) p[body.item].heard = (body.heard || 0) + before.heard;  // (the time listened adds up)
     store(PENDING, p);
   }
+  function pending(itemId) { return !!load(PENDING)[itemId]; }
   let flushing = false;
   async function flush() {
     if (flushing || !navigator.onLine) return;
@@ -232,6 +233,6 @@ window.Offline = (() => {
   });
   window.addEventListener('online', () => { flush(); pickUp(); });
 
-  return { patch: put, all, byItem, ready, progress, start, remove, resume, onChange, savePosition, queue, flush, space, supported,
+  return { patch: put, all, byItem, ready, progress, start, remove, resume, onChange, savePosition, queue, pending, flush, space, supported,
     want, unwant, wanted, wants, pickUp };
 })();

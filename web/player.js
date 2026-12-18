@@ -143,13 +143,14 @@ window.Player = (() => {
   async function load(id, here = false) {  // `here`: on this device, whatever a TV is doing
     stallEnd('closed');
     clearCountdown();
-    if (item && ready) await save(true);
+    if (item && ready) await Promise.race([save(true), new Promise((r) => setTimeout(r, 2500))]);  // (a bad network doesn't hold up the next one)
     ready = false;
     lastSaved = -1;
     local = window.Offline.ready(id);  // downloaded to this device: played from here, online or not
     try {
-      [item] = await Promise.all([Catfin.get('/api/item/' + id),  // fresh from the server: another device may have moved on
+      const asked = Promise.all([Catfin.get('/api/item/' + id),  // fresh from the server: another device may have moved on
         window.Cast.refresh()]);  // and is a TV on? then it plays there
+      [item] = await (local ? Catfin.soon(asked, ([r]) => late(r)) : asked);
       base = item.updated_at || 0;
     } catch (e) {
       if (!(e instanceof Catfin.NoNetwork) || !local) throw e;
@@ -618,6 +619,15 @@ window.Player = (() => {
     const kind = String(r.device || '').split('#')[0];
     const where = { Phone: 'your phone', Desktop: 'your computer', Linux: 'the computer', 'VR headset': 'the headset' }[kind];
     Catfin.toast('Picked up where you left off' + (where ? ' on ' + where : ''), 4000);
+  }
+
+  // The server's answer about a downloaded video that has begun without it
+  async function late(r) {
+    for (let i = 0; i < 40 && item && item.id === r.id && !ready; i++) await new Promise((ok) => setTimeout(ok, 250));
+    if (!item || item.id !== r.id || !ready || base !== null) return;
+    Object.assign(item, { next: r.next, next_brief: r.next_brief });
+    root.querySelector('[data-act=next]').hidden = !item.next;
+    if (r.updated_at && r.device !== me() && !window.Offline.pending(r.id)) adopt(r);
   }
 
   // Back to this page (the phone taken out again): has another device moved on in the meantime?

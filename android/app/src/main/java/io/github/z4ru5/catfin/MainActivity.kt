@@ -14,6 +14,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -48,13 +49,26 @@ class MainActivity : Activity() {
     private var note: View? = null
     private var seen = false
     private var casting = false
+    private var opened = false  // there is something to see: until then Android's start screen (the logo) stays
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         root = FrameLayout(this).apply { setBackgroundColor(getColor(R.color.ground)) }
         setContentView(root)
+        root.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                if (opened) root.viewTreeObserver.removeOnPreDrawListener(this)
+                return opened
+            }
+        })
+        root.postDelayed({ opened() }, 4000)  // (never stuck on it)
         requestedOrientation = upright
         if (Web.base(this).isEmpty()) ask("Where is your Catfin?", "Its address, as you open it in a browser.") else show(page(intent))
+    }
+
+    private fun opened() {
+        opened = true
+        root.invalidate()
     }
 
     private fun page(i: Intent?) = when (i?.getStringExtra("go")) {
@@ -100,6 +114,7 @@ class MainActivity : Activity() {
                 if (u.scheme == "https" || u.scheme == "http") runCatching { startActivity(Intent(Intent.ACTION_VIEW, u)) }
                 return true
             }
+            override fun onPageCommitVisible(view: WebView, url: String) = opened()
             override fun onReceivedError(view: WebView, req: WebResourceRequest, e: WebResourceError) {
                 if (req.isForMainFrame) ask("Can’t reach Catfin", "Is the phone online, and Tailscale on?")
             }
@@ -124,6 +139,7 @@ class MainActivity : Activity() {
 
     // ---------- when there is no page to show: what is wrong, try again, another address
     private fun ask(title: String, text: String) {
+        opened()
         note?.let { root.removeView(it) }
         val dp = resources.displayMetrics.density
         val box = LinearLayout(this).apply {

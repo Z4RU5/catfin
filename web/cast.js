@@ -156,7 +156,7 @@ window.Cast = (() => {
         const head = error ? '<p>' + Catfin.esc(error) + '</p>' : '';
         box.innerHTML = head + '<p class="cast-wait"><span class="dot"></span>Looking for Chromecasts at home…</p>';
         let list = [], why = '';
-        try { const r = await Catfin.get('/api/cast/devices'); list = r.devices || []; why = r.error || ''; } catch (e) { why = e instanceof Catfin.NoNetwork ? 'No connection to ' + Catfin.host() + '.' : e.message; }
+        try { const r = await Catfin.get('/api/cast/devices', 30000); list = r.devices || []; why = r.error || ''; } catch (e) { why = e instanceof Catfin.NoNetwork ? 'No connection to ' + Catfin.host() + '.' : e.message; }
         box.innerHTML = head + (list.length
           ? '<ul class="choices">' + list.map((d, i) => '<li><button data-i="' + i + '"><span>' + I('cast') + '</span><span>' + Catfin.esc(d.name) +
               (d.model && d.model !== d.name ? '<small>' + Catfin.esc(d.model) + '</small>' : '') + '</span></button></li>').join('') + '</ul>'

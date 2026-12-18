@@ -59,8 +59,8 @@ window.Books = (() => {
   const fresh = (book) => (b && b.id === book.id && ready ? Object.assign(book, { position: now(), started: now() > 30 && now() < length() - BOOK_END }) : book);
 
   async function fetchBook(id) {
-    try { return { book: await window.Catfin.get('/api/item/' + id), online: true }; } catch (e) {
-      const d = window.Offline.ready(id);
+    const d = window.Offline.ready(id), asked = window.Catfin.get('/api/item/' + id);
+    try { return { book: await (d ? window.Catfin.soon(asked, late) : asked), online: true }; } catch (e) {
       if (!(e instanceof window.Catfin.NoNetwork) || !d) throw e;
       return { book: fromDownload(d), online: false };
     }
@@ -264,6 +264,11 @@ window.Books = (() => {
       el.currentTime = savedPos = r.position;
       window.Catfin.toast('Picked up where you left off on another device', 4000);
     }
+  }
+  // the server's answer about a downloaded book that was opened without it
+  async function late(r) {
+    if (opening) await opening.catch(() => {});
+    if (b && b.id === r.id && ready && base === null && r.updated_at && r.device !== me() && !window.Offline.pending(r.id)) adopt(r);
   }
   async function catchUp() {
     if (!b || !ready || !el.paused || base === null) return;

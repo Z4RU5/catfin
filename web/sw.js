@@ -1,21 +1,44 @@
 // Catfin's service worker.
-// - The app's shell: network first, the cached copy when offline (so the app opens without the network).
+// - The app's shell: the copy kept here, at once, however slow the network is or without one. Each time Catfin opens,
+//   the server's is fetched behind it, all files or none; when it is another one, the open page is told (app.js loads it).
 // - Phone downloads: /offline/<file id> (and /offline/<file id>/<n>.vtt, .../cover.jpg) are answered from Cache Storage, with range
 //   requests sliced out of the stored file, so the same <video> plays them. Background Fetch downloads land here.
 // - Everything else, above all /media, /subs and /api, goes straight to the server untouched.
-const SHELL = 'catfin-shell-v8';
+const SHELL = 'catfin-shell-v9';
 const OFFLINE = 'catfin-offline';
 const APP = new URL(self.location.href).searchParams.has('app');  // in the Android app: it answers /offline/ itself, from files
 const FILES = ['/', '/app.js', '/app.css', '/native.js', '/player.js', '/cast.js', '/stream.js', '/offline.js', '/books.js', '/books.css', '/icons.js', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(refresh().then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k.startsWith('catfin-shell') && k !== SHELL).map((k) => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
+
+// The shell as the server has it now. Compared by content: a deploy gives every file a new date, also the unchanged ones.
+async function refresh() {
+  const cache = await caches.open(SHELL);
+  const ask = async (f) => {
+    const r = await fetch(f, { cache: 'no-cache', signal: AbortSignal.timeout(20000) });
+    if (!r.ok) throw new Error(f + ': ' + r.status);
+    return { f, r, bytes: new Uint8Array(await r.clone().arrayBuffer()) };
+  };
+  // (one first: on a network that doesn't answer, all of them at once would hold up what the page asks for)
+  const now = [await ask(FILES[0])];
+  now.push(...await Promise.all(FILES.slice(1).map(ask)));
+  const first = !(await cache.match('/'));
+  let changed = false;
+  for (const x of now) {
+    const old = await cache.match(x.f), was = old && new Uint8Array(await old.arrayBuffer());
+    if (was && was.length === x.bytes.length && was.every((b, i) => b === x.bytes[i])) continue;
+    changed = true;
+    await cache.put(x.f, x.r);
+  }
+  if (changed && !first) await tell({ type: 'new-shell' });
+}
 
 async function fromOffline(request, path) {
   const cache = await caches.open(OFFLINE);
@@ -47,10 +70,8 @@ self.addEventListener('fetch', (e) => {
     return;
   }
   if (!FILES.includes(url.pathname)) return;
-  e.respondWith(fetch(e.request).then((res) => {
-    if (res.ok) { const copy = res.clone(); caches.open(SHELL).then((c) => c.put(e.request, copy)); }
-    return res;
-  }).catch(() => caches.match(e.request, { ignoreSearch: true })));
+  e.respondWith(caches.open(SHELL).then((c) => c.match(url.pathname)).then((hit) => hit || fetch(e.request)));
+  if (e.request.mode === 'navigate') e.waitUntil(refresh().catch(() => {}));  // (no network: the next time)
 });
 
 // Background Fetch: the video (and its subtitles) arrived while the app may have been closed
