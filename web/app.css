@@ -313,6 +313,15 @@ body.playing .toast { bottom: 110px; }
 body.playing { background: #000; overflow: hidden; }
 .player { position: fixed; inset: 0; background: #000; z-index: 40; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
 .player video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+/* from the tap until the video moves (opening() in player.js) */
+.player .cover { position: absolute; inset: 0; background: #000; opacity: 0; pointer-events: none; transition: opacity .35s var(--ease); }
+.player .cover img { width: 100%; height: 100%; object-fit: cover; filter: brightness(.4); opacity: 0; }
+.player .cover img.in { opacity: 1; animation: fade .5s .3s both; }
+.player:not(.opening) .cover img { animation-play-state: paused; }  /* (a quick start: straight from black into the video) */
+.player.opening .cover { opacity: 1; transition: none; }
+.player.opening .spinner { animation: spin .9s linear infinite, fade .3s .5s both; }
+.player .shade, .player .mid, .player .foot { transition: opacity .35s var(--ease); }
+.player.opening .shade, .player.opening .mid, .player.opening .foot { opacity: 0; visibility: hidden; transition: none; }
 .player video::cue { background: #000000a8; color: #fff; font: 600 clamp(16px, 3.4vw, 30px)/1.3 system-ui, sans-serif; }
 /* while the controls show, the subtitles stand above them */
 .player video::-webkit-media-text-track-container { transition: transform .3s var(--ease); }

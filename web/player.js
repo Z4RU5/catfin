@@ -40,10 +40,13 @@ window.Player = (() => {
     return !!(window.MediaSource && MediaSource.isTypeSupported && MediaSource.isTypeSupported(type));
   }
 
+  // An Android WebView draws a grey play symbol in every <video> that has no poster: so it gets one, of nothing
+  const CLEAR = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
   function build(view) {
-    view.innerHTML = '<div class="player"><video playsinline preload="auto"></video><div class="castview" hidden><img alt=""></div>' +
+    view.innerHTML = '<div class="player opening"><video playsinline preload="auto" poster="' + CLEAR + '"></video><div class="cover"><img alt=""></div><div class="castview" hidden><img alt=""></div>' +
       '<div class="ripple left"><div>' + I('replay') + '<span></span></div></div><div class="ripple right"><div>' + I('forward') + '<span></span></div></div>' +
-      '<div class="spinner" hidden></div>' +
+      '<div class="spinner"></div>' +
       '<div class="ui"><div class="shade"></div>' +
       '<div class="head"><button class="pbtn" data-act="back" aria-label="Back">' + I('back') + '</button><div class="title"><b></b><span></span></div><p class="where" aria-live="polite"></p>' +
       '<button class="pbtn" data-act="cast" aria-label="Play on a TV" hidden>' + I('cast') + '</button></div>' +
@@ -87,10 +90,11 @@ window.Player = (() => {
     video.addEventListener('seeked', () => save());
     if (window.Native) ['play', 'pause', 'emptied'].forEach((t) => video.addEventListener(t, (e) => window.Native.awake(!e.target.paused)));  // (the screen stays on while it plays)
     video.addEventListener('waiting', () => { root.querySelector('.spinner').hidden = false; stallStart(); });
-    video.addEventListener('playing', () => { root.querySelector('.spinner').hidden = true; played = true; stallEnd('playing'); });
+    video.addEventListener('playing', () => { root.querySelector('.spinner').hidden = true; played = true; stallEnd('playing'); if (!video.seeking) opened(); });
+    video.addEventListener('seeked', () => { if (!video.paused) opened(); });
     video.addEventListener('pause', () => stallEnd('paused'));
     video.addEventListener('seeking', () => { seekAt = performance.now(); });
-    video.addEventListener('canplay', () => { root.querySelector('.spinner').hidden = true; });
+    video.addEventListener('canplay', () => { root.querySelector('.spinner').hidden = true; if (video.paused) opened(); });
     video.addEventListener('ended', onEnded);
     video.addEventListener('error', onError);
     document.addEventListener('fullscreenchange', () => {
@@ -100,6 +104,23 @@ window.Player = (() => {
       // that press means "out of the video", so it leaves the player too (one press, not two)
       if (touch && fullByUs && !document.fullscreenElement) { fullByUs = false; back(); }
     });
+  }
+
+  // From the tap until the video moves: black, then (only if it takes a moment) the title's picture, dimmed, and the
+  // spinner; no buttons yet. The video fades in from there, already at the place where it goes on.
+  function opening() {
+    const art = (item.show && item.show.art) || item.art || {};
+    const pic = (item.art && item.art.still) || art.backdrop;
+    const img = root.querySelector('.cover img');
+    img.classList.remove('in');  // (set again when it has loaded, see app.js)
+    if (pic) img.src = pic; else img.removeAttribute('src');
+    root.classList.add('opening');
+    root.querySelector('.spinner').hidden = false;
+  }
+  function opened() {
+    if (!root || !root.classList.contains('opening')) return;
+    root.classList.remove('opening');
+    root.querySelector('.spinner').hidden = true;
   }
 
   // The sound on a computer: a slider beside the button, and the arrows up and down; kept for the next video
@@ -197,6 +218,7 @@ window.Player = (() => {
       offer = '<button class="btn" data-act="try">Try anyway</button>';
     }
     if (why) {
+      opened();
       notice.innerHTML = '<p>' + Catfin.esc(why) + '</p>' + (offer || '');
       notice.hidden = false;
       root.querySelector('.mid').hidden = true;
@@ -226,6 +248,7 @@ window.Player = (() => {
     root.querySelector('[data-act=cc]').hidden = !subs.length && soundtracks < 2;
     played = false;
     plain = false;
+    opening();
     source();
     // the server is preparing this episode with the show's other soundtrack: play the old copy, switch when it's ready
     const tr = !local && item.file && item.file.tracks;
@@ -250,7 +273,11 @@ window.Player = (() => {
       if (got === null || item !== it || casting || !root) return;  // moved on meanwhile
       if (!got) { plain = true; video.src = url + '?v=' + Date.now(); }
     }
-    if (play) video.play().catch(() => { if (root) show(true); });  // autoplay refused: the big play button is there
+    if (play) video.play().catch((e) => {  // autoplay refused: the big play button is there
+      if (!root) return;
+      if (e.name !== 'AbortError') opened();  // (that one: another source took over, or it was paused)
+      show(true);
+    });
   }
   function again() {  // the same video from the same place: its file has changed, or it goes on as a plain file
     if (ready) swapAt = video.currentTime;
@@ -313,7 +340,11 @@ window.Player = (() => {
     wake();
   }
 
-  function toggle() { video.paused ? video.play().catch(() => {}) : video.pause(); }
+  function toggle() {
+    if (video.paused) return void video.play().catch(() => {});
+    video.pause();
+    opened();  // (paused before it began: the buttons are needed)
+  }
   function paintPlay() {
     const b = root.querySelector('[data-act=play]');
     b.innerHTML = I(video.paused ? 'play' : 'pause');
@@ -653,6 +684,7 @@ window.Player = (() => {
   // stays false: the server saves the place.
   let castPainted = '', moving = false;
   async function toTv() {
+    opened();
     el.pause();
     el.querySelectorAll('track').forEach((t) => t.remove());  // (its last line would stay on the screen)
     window.Stream.detach();
@@ -851,6 +883,7 @@ window.Player = (() => {
       window.Stream.detach();
       return again();
     }
+    opened();
     const f = item.file || local || {};
     const n = root.querySelector('.notice');
     n.innerHTML = '<p>This device can’t play this file (' + Catfin.esc(f.vcodec) + ', ' + Catfin.esc(f.acodec || 'no sound') + ').</p>';
