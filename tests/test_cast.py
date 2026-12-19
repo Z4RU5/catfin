@@ -389,14 +389,35 @@ class Menu(Setting, unittest.TestCase):
         # a line that broke: the page says which button it heard last, and gets the rest
         q = urllib.request.Request(self.tv.page + "keys?after=0", headers={"Last-Event-ID": "8"})
         with urllib.request.urlopen(q, timeout=5) as r:
-            self.assertIn(b"id: 10\ndata: down down\n", b"".join(r.readline() for _ in range(4)))
+            self.assertIn(b"id: 9\ndata: down\n\nid: 10\ndata: down\n", b"".join(r.readline() for _ in range(7)))
         m.seen = was = m.seen - 50
         self.assertEqual(self.get("here")[0], 200)
         self.assertGreater(m.seen, was + 40)
         with mock.patch("sys.stderr") as err:
-            self.get("here?n=10&ms=31")
+            self.get("here?n=10&ms=31&c=7&worst=90")
             self.get("here?n=10&ms=x")
-        self.assertEqual(sum("31 of them" in str(c) for c in err.write.mock_calls), 1)
+        self.assertEqual(sum("31 of them" in str(c) and "7 since the last line, the slowest 90 ms" in str(c) for c in err.write.mock_calls), 1)
+
+    def test_buttons_that_overtake_each_other_are_put_in_order(self):
+        self.open()
+        m = self.agent.session.menu
+        keys = ["down", "right", "right", "up", "left", "ok"]
+        press = lambda no: threading.Thread(target=lambda: self.ask("key", key=keys[no - 1], **{"from": "phone", "no": no, "took": 12}))  # noqa: E731
+        late = [press(no) for no in (6, 4, 5, 2, 3)]
+        for t in late:
+            t.start()
+        time.sleep(0.05)
+        self.assertEqual(m.n, 0)  # they wait for the first one
+        first = press(1)
+        first.start()
+        for t in late + [first]:
+            t.join(3)
+        self.assertEqual([k for _, k, _ in m.keys], keys)
+        self.assertEqual(m.took, 12)
+        t = time.monotonic()
+        self.ask("key", key="down", **{"from": "phone", "no": 8})  # 7 never came: not for long
+        self.assertLess(time.monotonic() - t, 1)
+        self.assertEqual(m.n, 7)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
     def test_pictures_come_in_the_size_the_tv_shows(self):

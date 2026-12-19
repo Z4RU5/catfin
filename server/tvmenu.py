@@ -10,7 +10,8 @@ Everything is below <path>/:  (nothing), tv.js, tv.css, app.css, icons.js, icon.
   home, show/<id>, item/<id>     what the app's own pages get (state.py)
   art/<id>/<kind>.jpg, thumb/<file id>/<second>.jpg     pictures the server already has, in the size the TV shows them
   keys?after=<n>                 a line that stays open: the remote's buttons, each as it is pressed (server-sent events)
-  here?n=<n>&ms=<ms>             the page is still there; that button was on the screen so long after it had arrived
+  here?n=<n>&ms=<ms>&c=<count>&worst=<ms>   the page is still there; that button was on the screen so long after it had
+                                 arrived; how many there were since the last word, and the slowest of them
   POST play {item, start, place}, POST ready {item}
 """
 import json
@@ -70,13 +71,15 @@ class Menu:
         self.at = "/" + secrets.token_urlsafe(24)
         self.more = threading.Condition()
         self.keys, self.n = [], 0      # (number, button, when)
+        self.took = 0                  # the phone's slowest way here and back since the last line in the log, ms
         self.over, self.round = False, 0  # round: how often the page was opened
         self.seen = 0.0                # when the page last asked for something (monotonic), 0: not since it was opened
         self.place, self.notice = None, None  # where it was when a video started; why that video ended
 
     # --- the remote
-    def press(self, keys):
+    def press(self, keys, took=None):
         with self.more:
+            self.took = max(self.took, took if isinstance(took, int) else 0)
             for k in keys:
                 self.n += 1
                 self.keys.append((self.n, k, time.monotonic()))
@@ -97,13 +100,13 @@ class Menu:
             self.more.notify_all()
 
     def wait(self, after, mine):
-        """The buttons after that one, as soon as there are any: (number of the last, buttons), or None when the page whose
-        round this is isn't wanted any more."""
+        """The buttons after that one, as soon as there are any: [(number, button)], or None when the page whose round this
+        is isn't wanted any more."""
         with self.more:
             self.more.wait_for(lambda: self.over or self.n > after or self.round != mine, WAIT)
             if self.over or self.round != mine:
                 return None
-            return self.n, [k for n, k, _ in self.keys if n > after]
+            return [(n, k) for n, k, _ in self.keys if n > after]
 
     def line(self, h, after):
         """The remote's buttons, for as long as the page is there."""
@@ -119,10 +122,10 @@ class Menu:
         h.wfile.write(b"retry: 300\n\n")
         while True:
             got = self.wait(after, mine)
-            if not got:
+            if got is None:
                 return
-            after, keys = got
-            h.wfile.write(("id: %d\ndata: %s\n\n" % (after, " ".join(keys)) if keys else ":\n\n").encode())
+            after = got[-1][0] if got else after
+            h.wfile.write(("".join("id: %d\ndata: %s\n\n" % one for one in got) or ":\n\n").encode())  # (each by itself)
 
     def here(self, q):
         with self.more:
@@ -130,7 +133,10 @@ class Menu:
                 self.seen = time.monotonic()
             t = next((t for n, _, t in self.keys if str(n) == q.get("n")), None)
         if t and (q.get("ms") or "").isdigit():
-            print("the TV's menu: a button was on the screen after %d ms, %s of them the TV's own work" % ((time.monotonic() - t) * 1000, q["ms"]), file=sys.stderr, flush=True)
+            took, self.took = self.took, 0
+            many = {k: int(q[k]) if (q.get(k) or "").isdigit() else 0 for k in ("c", "worst")}
+            print("the TV's menu: a button was on the screen after %d ms, %s of them the TV's own work; %d since the last line, the slowest %d ms on the TV; the phone's way here and back up to %d ms"
+                  % ((time.monotonic() - t) * 1000, q["ms"], many["c"], many["worst"], took), file=sys.stderr, flush=True)
 
     # --- the page
     def answer(self, h, head=False):
@@ -151,7 +157,7 @@ class Menu:
         if rest == "home":
             home = state.home(self.user)
             with self.more:
-                out = {**{k: home[k] for k in ("continue", "shows", "films", "watched")}, "n": self.n, "place": self.place, "notice": self.notice}
+                out = {**{k: home[k] for k in ("continue", "shows", "films", "watched", "stopped")}, "n": self.n, "place": self.place, "notice": self.notice}
                 self.notice, self.seen = None, time.monotonic()  # (only now is the page really there)
             return self.json(h, out)  # (not under the lock: a TV that stops reading would hold up the remote)
         m = re.fullmatch(r"(show|item)/([0-9a-f]{16})", rest)

@@ -42,6 +42,24 @@ main { padding: 0; }
 #rows .btn { transition: none; font-size: 17px; margin-right: -2px; }
 #rows .seasons { gap: 26px; overflow: visible; width: max-content; margin: 0; padding: 0 48px; }
 #rows .seasons button { font-size: 19px; transition: none; }
+#rows .seasons .sort { display: inline-flex; align-items: center; gap: 8px; margin-left: 24px; }
+#rows .seasons .sort .i { width: 20px; height: 20px; }
+/* Series and Movies: the two tiles on Home, and the page with all of them, which has the whole screen */
+#rows .roomy { padding-top: 8px; }  /* (for the ring) */
+#rows img:not([src]) { visibility: hidden; }
+#rows .door { width: 344px; height: 150px; padding: 16px 18px; transition: none; }
+#rows .door img { transition: none; }
+#rows .door b { font-size: 24px; }
+#rows .door small { font-size: 18px; }
+.lib .hero { visibility: hidden; }
+.lib #rows { top: 76px; height: 644px; }
+.lib #rows .shelf { padding-bottom: 12px; }
+#rows h1 { margin: 0; padding: 4px 48px 0; font-size: 34px; line-height: 44px; }
+.lib #rows .seasons { margin: 2px 0 0; }
+.lib #rows .strip { will-change: auto; }
+#rows .eight .card { width: 137px; }
+#rows .eight .card .name { font-size: 15px; }
+#rows .eight .card .meta { font-size: 13.5px; }
 #rows .empty { margin: 30px 48px; padding: 0; font-size: 19px; }
 /* what is chosen: one ring for everything, which moves there */
 #ring { position: absolute; top: 0; left: 0; border: 3px solid #fff; border-radius: 14px; pointer-events: none; }

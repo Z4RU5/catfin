@@ -359,21 +359,25 @@ window.Cast = (() => {
   // ---------- the remote for the menu on the TV: it lies over the page it was opened on (a layer: back puts it away)
   let remoteBox = null, leaveRemote = null;
   let browsing = false;  // the remote was put away for the app's own pages: after a video it doesn't come back by itself
-  let waiting = [], sending = false;
-  async function pressKey(key) {  // several quick presses go together, in their order
-    waiting.push(key);
+  // Every press goes off by itself at once, without waiting for the answer to the one before. They are numbered, so that
+  // the server can put them back in order when one overtakes another.
+  const hand = Math.random().toString(36).slice(2, 12);
+  let pressed = 0, unanswered = 0, took = 0;  // took: how long the last answer needed (for the server's log)
+  async function pressKey(key) {
+    if (!connected()) return;
     if (navigator.vibrate) navigator.vibrate(8);
-    if (sending) return;
-    sending = true;
+    const no = ++pressed, t = performance.now();
+    unanswered += 1;
+    tv.t = Date.now();
+    gen += 1;
     try {
-      while (waiting.length && connected()) {
-        const keys = waiting.splice(0, 30);
-        tv.t = Date.now();
-        await send('key', { key: keys.join(' '), device: tv.id });
-      }
+      const r = await Catfin.post('/api/cast', { do: 'key', key, device: tv.id, from: hand, no, took });
+      took = Math.round(performance.now() - t);
+      if (no === pressed) { gen += 1; take(r); }  // (an older answer knows less)
+      if (r.error) throw new Error(r.error);
     } catch (e) {
-      Catfin.toast(Catfin.esc(e instanceof Catfin.NoNetwork ? 'No connection to ' + Catfin.host() + '.' : e.message));
-    } finally { waiting = []; sending = false; }
+      if (no === pressed) Catfin.toast(Catfin.esc(e instanceof Catfin.NoNetwork ? 'No connection to ' + Catfin.host() + '.' : e.message));
+    } finally { unanswered -= 1; }
   }
   function remote() {
     if (remoteBox || !connected()) return;
@@ -399,7 +403,7 @@ window.Cast = (() => {
       if (!b || e.button > 0) return;
       const k = b.dataset.key;
       let more = 40;  // (should the finger's leaving ever get lost)
-      const again = () => { if (document.hidden || !remoteBox || !more--) return letGo(); pressKey(k); held = setTimeout(again, 130); };
+      const again = () => { if (document.hidden || !remoteBox || !more--) return letGo(); if (unanswered < 4) pressKey(k); held = setTimeout(again, 130); };
       letGo();
       pressKey(k);
       if (['up', 'down', 'left', 'right'].includes(k)) held = setTimeout(again, 380);

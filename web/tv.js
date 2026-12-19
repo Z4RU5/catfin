@@ -4,7 +4,8 @@
 // Google's own player, which takes this page's place; afterwards it is opened anew and goes back to where it was.
 // (A keyboard works too: arrows, Enter, Escape, H, space.) A Chromecast's browser may be years old: plain JavaScript.
 // It is also very slow. So: where everything is gets measured once, when a page is drawn; a button then only moves things
-// by `transform`, in one step (an animation stutters there); words and pictures at the top follow once nobody presses;
+// by `transform`, in one step (an animation stutters there), and every button is shown by itself, also when several arrive
+// together. Words and pictures follow once nobody presses, a little at a time, so that a button never waits long for them;
 // pictures come in the size they're shown.
 'use strict';
 
@@ -74,7 +75,7 @@
 
   function poster(x) {
     const show = x.kind === 'show', away = show ? !x.on_server : !ready(x), n = show ? x.seasons.length : 0;
-    const word = !show ? state(x) || x.year || x.first_year : away ? (x.busy ? 'Getting ready' : 'Not ready yet') : n === 1 && x.seasons[0] !== 1 ? 'Season ' + x.seasons[0] : n + (n === 1 ? ' season' : ' seasons');
+    const word = x.gone ? 'Not on the drive' : !show ? state(x) || x.year || x.first_year : away ? (x.busy ? 'Getting ready' : 'Not ready yet') : n === 1 && x.seasons[0] !== 1 ? 'Season ' + x.seasons[0] : n + (n === 1 ? ' season' : ' seasons');
     return { id: x.id, pic: art(x).backdrop, to: PATH[show ? 'show' : 'film'](x.id),
       html: card(away ? ' away' : '', [art(x).poster], x.title, '', x.title, word),
       info: about({ title: x.title, facts: facts(x, show ? [] : [minutes(x.duration)]), text: x.summary }),
@@ -89,6 +90,20 @@
         facts: series ? '' : facts(x, [minutes(x.duration)]), pct: going(x) ? pct(x) : 0, text: x.summary || of.summary }),
       ok: () => (ready(x) ? start(x, of.title) : open(series ? 'show' : 'film', of.id)) };
   }
+  // Series and Movies: the two tiles on Home, and the page with all of them (the app's doors() and library())
+  const SHELVES = { series: { kind: 'show', name: 'Series' }, movies: { kind: 'film', name: 'Movies' } };
+  const allOf = (d, kind) => (kind === 'show' ? d.shows : d.films).concat(d.watched.concat(d.stopped).filter((x) => x.kind === kind));
+  const doors = (d) => Object.keys(SHELVES).map((id) => [id, SHELVES[id].name, allOf(d, SHELVES[id].kind)]).filter((s) => s[2].length).map((s) => {
+    const pic = art(s[2].find((x) => art(x).backdrop)).backdrop;
+    return { id: s[0], pic, html: '<div class="door">' + (pic ? '<img alt="" decoding="async" data-src="' + esc(url(pic)) + '">' : '') + '<b>' + s[1] + '</b><small>' + s[2].length + '</small></div>',
+      info: about({ title: s[1], sub: s[2].length + (s[2].length === 1 ? ' title' : ' titles') }), ok: () => open('library', s[0]) };
+  });
+  const byTitle = (a, b) => a.title.replace(/^(the|an?) /i, '').localeCompare(b.title.replace(/^(the|an?) /i, ''), undefined, { numeric: true });
+  const yearOf = (x) => x.year || x.first_year || 0;
+  const SORTS = [['Recently added', (a, b) => (b.added || 0) - (a.added || 0)], ['Title', () => 0], ['Release year', (a, b) => yearOf(b) - yearOf(a)], ['IMDb rating', (a, b) => (b.imdb || 0) - (a.imdb || 0)]];
+  const SHOWN = [['All', () => true], ['Ready to watch', (x) => (x.kind === 'show' ? x.on_server > 0 : ready(x))], ['Not watched', (x) => (x.kind === 'show' ? x.watched < x.total : !x.watched)],
+    ['Watched', (x) => (x.kind === 'show' ? x.watched === x.total : x.watched)]];
+  const ACROSS = 8;
   const button = (id, icon, word, ok) => ({ id, html: '<span class="btn' + (id === 'play' ? ' main' : '') + '">' + I(icon) + esc(word) + '</span>', ok });
   // what can be done with one episode or film
   function buttons(x, title, which) {
@@ -100,9 +115,19 @@
 
   // ---------- pages: { kind, id, text, rows: [{ name, items, c }], r, info, pic, snap, busy }; r and c: where the highlight is
   const build = {
-    home: (d) => ({ snap: true, rows: [['Continue watching', d.continue.map(goingOn)], ['Series', d.shows.map(poster)], ['Movies', d.films.map(poster)], ['Watched', d.watched.filter((x) => !x.gone).map(poster)]]
+    home: (d) => ({ snap: true, rows: [['Continue watching', d.continue.map(goingOn)], ['Library', doors(d)], ['Series', d.shows.map(poster)], ['Movies', d.films.map(poster)], ['Watched', d.watched.filter((x) => !x.gone).map(poster)]]
       .filter((r) => r[1].length).map((r) => ({ name: r[0], items: r[1] })),
     busy: d.continue.concat(d.films).some(busy) || d.shows.some((s) => s.busy) }),
+    library: (d, page) => {
+      const all = allOf(d, SHELVES[page.id].kind), sort = page.sort || 0, shown = page.shown || 0;
+      const list = all.filter(SHOWN[shown][1]).sort((a, b) => SORTS[sort][1](a, b) || byTitle(a, b)), rows = [];
+      const change = (what, v) => { page[what] = v; make(page, d); draw(); };
+      rows.push({ name: 'shown', cls: 'seasons', at: 'f' + shown, items: SHOWN.map((s, i) => ({ id: 'f' + i, html: '<button class="' + (i === shown ? 'on' : '') + '">' + s[0] + '</button>',
+        seen: () => { if ((page.shown || 0) !== i) change('shown', i); }, ok: () => move('down') }))
+        .concat({ id: 'sort', html: '<button class="sort">' + I('sort') + SORTS[sort][0] + '</button>', ok: () => change('sort', (sort + 1) % SORTS.length) }) });
+      for (let i = 0; i < list.length; i += ACROSS) rows.push({ name: 'g' + i, grid: true, items: list.slice(i, i + ACROSS).map(poster) });
+      return { rows, head: SHELVES[page.id].name, empty: list.length ? '' : 'Nothing matches.', busy: all.some((x) => (x.kind === 'show' ? x.busy : busy(x))) };
+    },
     show: (d, page) => {
       const all = [].concat.apply([], d.seasons.map((s) => s.episodes)), up = all.find((e) => e.id === d.up_next);
       if (!d.seasons.some((s) => s.season === page.season)) page.season = up ? up.season : d.seasons[0].season;
@@ -121,9 +146,10 @@
     film: (d) => ({ rows: [{ name: 'do', items: buttons(d, d.title, '') }], pic: art(d).backdrop, busy: busy(d),
       info: about({ title: d.title, facts: facts(d, [minutes(d.duration || (d.runtime && d.runtime * 60)), d.stereo ? '3D' : '', going(d) ? left(d) : '']), pct: going(d) ? pct(d) : 0, text: d.summary }) }),
   };
-  const PATH = { home: () => 'home', show: (id) => 'show/' + id, film: (id) => 'item/' + id };
+  const PATH = { home: () => 'home', library: () => 'home', show: (id) => 'show/' + id, film: (id) => 'item/' + id };
   const stack = [];
   const top = () => stack[stack.length - 1];
+  const kept = (p) => Object.assign({ kind: p.kind, id: p.id, shown: p.shown, sort: p.sort }, at(p));  // what it takes to open it again
   const at = (page) => { const r = page.rows[page.r]; return r ? { row: r.name, item: r.items[r.c].id } : {}; };
 
   // A page's data made into rows. Every row keeps its place, and the highlight stays on the same thing (`goal`: { row, item })
@@ -146,12 +172,14 @@
     }
   }
   let asked = 0;
+  const same = (text) => text.replace(/, "n": \d+, "place": .*$/, '');  // (Home's answer ends with things that aren't on the page)
   async function open(kind, id, goal) {
-    const mine = ++asked, page = { kind, id };
+    const mine = ++asked, page = { kind, id, shown: goal && goal.shown, sort: goal && goal.sort };
     try {
-      const got = await view(PATH[kind](id));
+      const first = kind === 'library' && stack[0];  // (Home has it all already)
+      const got = first ? { d: first.data, text: first.text } : await view(PATH[kind](id));
       if (mine !== asked) return null;
-      page.text = got.text;
+      page.text = same(got.text);
       make(page, got.d, goal);
       stack.push(page);
       draw();
@@ -162,8 +190,8 @@
     const page = top();
     try {
       const got = await read(PATH[page.kind](page.id));
-      if (top() !== page || got.text === page.text) { if (top() === page) again(page); return; }
-      page.text = got.text;
+      if (top() !== page || same(got.text) === page.text) { if (top() === page) again(page); return; }
+      page.text = same(got.text);
       make(page, got.d);
       draw();
     } catch (_) { /* as it was */ }
@@ -177,8 +205,9 @@
   }
   function draw() {
     const page = top(), box = $('#rows');
-    box.innerHTML = page.rows.length ? '<div class="all">' + page.rows.map((r) => '<section class="shelf">' + (page.snap ? '<h2>' + esc(r.name) + '</h2>' : '') +
-      '<div class="strip' + (r.name === 'seasons' ? ' seasons' : '') + '">' + r.items.map((x) => x.html).join('') + '</div></section>').join('') + '</div><div id="ring"></div>'
+    document.body.classList.toggle('lib', page.kind === 'library');
+    box.innerHTML = page.rows.length ? '<div class="all">' + (page.head ? '<h1>' + esc(page.head) + '</h1>' : '') + page.rows.map((r) => '<section class="shelf">' + (page.snap && r.name !== 'Library' ? '<h2>' + esc(r.name) + '</h2>' : '') +
+      '<div class="strip' + (r.cls || r.name === 'seasons' ? ' seasons' : r.grid ? ' eight' : r.name === 'Library' || r.name === 'do' ? ' roomy' : '') + '">' + r.items.map((x) => x.html).join('') + '</div></section>').join('') + (page.empty ? '<p class="empty">' + page.empty + '</p>' : '') + '</div><div id="ring"></div>'
       : '<p class="empty">Nothing here yet. Plug the drive into the server, and what’s on it shows up here.</p>';
     if (page.rows.length) measure(page);
     light();
@@ -187,9 +216,10 @@
   // Where everything is, read once: asking the browser for it at every button is what makes a slow one stutter
   const RING = 6;  // (3 px of ring, 3 px between it and the thing)
   function measure(page) {
-    const all = $('#rows .all');
+    const all = document.querySelectorAll('#rows .shelf');
+    page.h = $('#rows').clientHeight;
     page.rows.forEach((r, i) => {
-      const el = all.children[i], strip = el.lastElementChild;
+      const el = all[i], strip = el.lastElementChild;
       r.el = el;
       r.strip = strip;
       r.y = el.offsetTop;
@@ -208,11 +238,11 @@
   }
   const slide = (el, x, y) => { el.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)'; };
   // The ring where it belongs, and the rows slid so that it can be seen. Only what changes is touched.
-  let after = null, lastMove = 0;
+  let after = null, backTimer = null, lastMove = 0;
   function light() {
     const page = top(), r = page.rows[page.r];
     if (!r) { $('#info').innerHTML = ''; return; }
-    const y = page.snap ? r.y - 2 : Math.max(0, r.y + r.h - 354), box = r.boxes[r.c];
+    const y = page.snap ? r.y - 2 : Math.max(0, r.y + r.h - page.h), box = r.boxes[r.c];
     const x = Math.min(r.far, Math.max(0, box.x - (r.c ? 110 : 48)));  // (a little of the one before it stays)
     if (r.x === null) page.rows.forEach((o) => { if (o !== r) { o.x = Math.min(o.far, Math.max(0, o.boxes[o.c].x - (o.c ? 110 : 48))); slide(o.strip, -o.x, 0); } });
     if (r.x !== x) { r.x = x; slide(r.strip, -x, 0); }
@@ -230,10 +260,11 @@
     }
     slide(ring, box.x - x - RING, r.ringY - y - RING);
     // the words at the top, the pictures further on: once this is on the screen, and not for what is only passed
-    const now = Date.now(), quick = now - lastMove < 220;
+    const now = Date.now(), quick = now - lastMove < 450;
     lastMove = now;
     clearTimeout(after);
-    after = setTimeout(settle, quick ? 220 : 110);
+    clearTimeout(backTimer);
+    after = setTimeout(settle, quick ? 320 : 110);
   }
   let told = null;
   function settle() {
@@ -241,10 +272,18 @@
     if (!x || !r.els) return;
     const info = x.info || page.info || '';
     if (info !== told) { told = info; $('#info').innerHTML = info; }
-    page.rows.forEach((o, i) => { if (i >= page.r - 1 && i <= page.r + 1) o.els.forEach((el, k) => { if (k > o.c - 4 && k < o.c + 10) picture(el); }); });
-    backdrop(url(x.pic || page.pic) || null);
+    // then the pictures, two at a time, the nearest first; then the big one; then the page OK would open. A button stops it.
+    const near = [];
+    page.rows.forEach((o, i) => { if (i >= page.r - 1 && i <= page.r + 2) o.els.forEach((el, k) => { if (k > o.c - 4 && k < o.c + 10 && el.querySelector('img[data-src]')) near.push([Math.abs(k - o.c) + (o === r ? 0 : 5), el]); }); });
+    near.sort((a, b) => a[0] - b[0]);
+    const rest = () => {
+      if (top() !== page) return;
+      if (near.length) { near.splice(0, 2).forEach((p) => picture(p[1])); after = setTimeout(rest, 30); return; }
+      backdrop(url(x.pic || page.pic) || null);
+      after = setTimeout(() => { if (top() !== page) return; if (x.to) fetchAhead(x.to); if (x.seen) x.seen(); }, 250);
+    };
     clearTimeout(after);
-    after = setTimeout(() => { if (top() === page && x.to) fetchAhead(x.to); if (x.seen) x.seen(); }, 250);
+    after = setTimeout(rest, 30);
   }
   function picture(el) {
     const img = el.querySelector('img[data-src]');
@@ -256,12 +295,12 @@
     img.onload = () => { const word = img.previousElementSibling; if (word) word.remove(); };
     next();
   }
-  let shown = null, backTimer = null;
+  let shown = null;
   function backdrop(src) {
-    if (src === shown) return;
-    shown = src;
     clearTimeout(backTimer);
+    if (src === shown) return;
     backTimer = setTimeout(() => {  // (not for everything the ring only passes)
+      shown = src;
       const box = $('.hero .pic'), old = [].slice.call(box.children);
       const gone = () => old.forEach((i) => i.remove());
       if (!src) return gone();
@@ -287,7 +326,7 @@
     $('#start').classList.add('in');
     const done = () => { clearTimeout(starting); starting = null; $('#start').classList.remove('in'); };
     starting = setTimeout(done, 50000);  // (by then the server has opened this page anew, or given up)
-    try { await tell('play', { item: x.id, start: !!over, place: stack.map((p) => Object.assign({ kind: p.kind, id: p.id }, at(p))) }); } catch (e) { done(); notice(e.message); }
+    try { await tell('play', { item: x.id, start: !!over, place: stack.map(kept) }); } catch (e) { done(); notice(e.message); }
   }
   async function fetchIt(x) {
     if (x.where === 'gone') return notice('This isn’t on the drive any more.');
@@ -299,7 +338,7 @@
       refresh();
     } catch (e) { notice(e.message); }
   }
-  let moved = false;  // (several buttons that arrive together are shown as one step)
+  let moved = false;
   function move(key) {
     const page = top(), r = page.rows[page.r];
     if (!r) return;
@@ -310,6 +349,7 @@
     } else {
       if (!page.rows[page.r + by]) return;
       page.r += by;
+      if (page.rows[page.r].grid) page.rows[page.r].c = r.grid ? Math.min(r.c, page.rows[page.r].items.length - 1) : 0;  // (straight up and down)
     }
     moved = true;
   }
@@ -338,17 +378,35 @@
   function show() { if (moved) { moved = false; light(); } }
 
   // ---------- the remote's buttons, and a keyboard's
+  // Buttons that arrive together are still shown one after the other, quickly, but so that the eye sees each step
+  const STEP = 45;
+  const line = [];
+  let stepping = false, count = 0, worst = 0;
+  function step() {
+    const b = line.shift();
+    stepping = !!b;
+    if (!b) return;
+    press(b.key);
+    show();
+    requestAnimationFrame(() => setTimeout(() => {  // (now it is on the screen)
+      const ms = Math.round(performance.now() - b.t);
+      count += 1;
+      worst = Math.max(worst, ms);
+      if (Date.now() - told_at >= 3000) {  // now and then: how long it took (the server's log)
+        told_at = Date.now();
+        here('?n=' + b.n + '&ms=' + ms + '&c=' + count + '&worst=' + worst);
+        count = worst = 0;
+      }
+      setTimeout(step, line.length > 8 ? 0 : line.length ? STEP : 0);
+    }, 0));
+  }
   let n = 0, told_at = 0;
   function listen() {
-    const line = new EventSource('keys?after=' + n);  // (it comes back by itself, and says which button it heard last)
-    line.onmessage = (e) => {
-      const t = performance.now();
+    const source = new EventSource('keys?after=' + n);  // (it comes back by itself, and says which button it heard last)
+    source.onmessage = (e) => {
       n = +e.lastEventId;
-      e.data.split(' ').forEach(press);
-      show();
-      if (Date.now() - told_at < 3000) return;
-      told_at = Date.now();  // now and then: how long it took until it was on the screen (the server's log)
-      requestAnimationFrame(() => setTimeout(() => here('?n=' + n + '&ms=' + Math.round(performance.now() - t)), 0));
+      line.push({ key: e.data, n, t: performance.now() });
+      if (!stepping) step();
     };
     setInterval(here, 20e3, '');
   }
@@ -425,7 +483,7 @@
     if (place.length > 1) {  // (from Home itself: what was watched last stands first there)
       make(top(), d, place[0]);
       draw();
-      await open(place[1].kind, place[1].id);  // its highlight: what comes next
+      for (let i = 1; i < place.length; i++) await open(place[i].kind, place[i].id, i < place.length - 1 ? place[i] : null);  // (the last one's highlight: what comes next)
     }
     listen();
   })();

@@ -18,6 +18,7 @@ Unix socket (cast.py).
   the file (another soundtrack) by itself. Lost Wi-Fi: it looks for the running player again for a minute.
 """
 import argparse
+import contextlib
 import json
 import os
 import secrets
@@ -1189,6 +1190,7 @@ class Agent:
     def __init__(self, data, user, port=PORT):
         self.data, self.user, self.port = data, user, port
         self.session, self.lock = None, threading.Lock()
+        self.turns, self.hands = threading.Condition(), {}  # each phone's next button (turn())
         self.files, self.files_lock = None, threading.Lock()
         self.no_menu = False  # the menu didn't open the last time
 
@@ -1327,9 +1329,32 @@ class Agent:
             return self.start({"device": q.get("device")})
         s.touched = time.monotonic()
         if not s.v:
-            s.menu.press(keys)
+            s.menu.press(keys, q.get("took"))
+
+    @contextlib.contextmanager
+    def turn(self, q):
+        """The remote sends every button by itself, so one may overtake another: each waits here until those before it are
+        through. For a moment only, because one may never come."""
+        hand, no = q.get("from"), q.get("no")
+        if q.get("do") != "key" or not isinstance(hand, str) or not isinstance(no, int) or len(hand) > 32:
+            yield
+            return
+        with self.turns:
+            self.turns.wait_for(lambda: no <= self.hands.get(hand, 1), 0.3)
+        try:
+            yield
+        finally:
+            with self.turns:
+                self.hands[hand] = max(no + 1, self.hands.pop(hand, 1))  # (the one used last stands last)
+                while len(self.hands) > 8:
+                    del self.hands[next(iter(self.hands))]
+                self.turns.notify_all()
 
     def handle(self, q):
+        with self.turn(q):
+            return self._handle(q)
+
+    def _handle(self, q):
         """One question from the web service; always an answer, with an "error" in words when it can't be done."""
         do = q.get("do")
         try:
