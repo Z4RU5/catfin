@@ -73,7 +73,7 @@ class Wire(unittest.TestCase):
         self.assertEqual(castv2.parse_answer(struct.pack(">6H", 0, 0, 1, 0, 0, 0) + b"\xc0\x0c" + b"\0" * 4, "x"), [])  # a name that is its own end
 
 
-class Casting(unittest.TestCase):
+class Setting:
     SECONDS = 600
 
     def setUp(self):
@@ -131,6 +131,9 @@ class Casting(unittest.TestCase):
         self.ask("load", item=self.iid(n), device="tv", **q)
         self.assertTrue(wait(lambda: self.ask("status")["state"] == "playing"), self.agent.handle({"do": "status"}))
 
+
+
+class Casting(Setting, unittest.TestCase):
     def test_play_and_the_buttons(self):
         db.set_meta("pref_subs", "fre")
         db.run("INSERT INTO state (user, item_id, position, duration, updated_at) VALUES ('me', ?, 200, 600, 1)", (self.iid(1),))
@@ -283,6 +286,124 @@ class Casting(unittest.TestCase):
         self.ask("load", item=self.iid(1), device="tv")
         self.assertTrue(wait(lambda: not self.agent.handle({"do": "status"})["session"], 15))
         self.assertIn("doesn’t answer", self.agent.handle({"do": "status"})["ended"]["why"])
+
+
+class SoundOnASpeaker(Setting, unittest.TestCase):
+    """The picture on the TV, the sound alone on a speaker (a second stand-in), kept in step by the server."""
+
+    def setUp(self):
+        super().setUp()
+        self.nest = FakeChromecast()
+        self.addCleanup(self.nest.server.close)
+        devices = json.loads(db.get_meta("cast_devices"))
+        db.set_meta("cast_devices", json.dumps(devices + [{"id": "nest", "name": "Kitchen", "model": "Google Nest Mini", "host": "127.0.0.1", "port": self.nest.port}]))
+        made = []
+
+        def make(data, v, gentle=False):
+            out = os.path.join(data, "converted", "%s.sound.m4a" % v["file"])
+            with open(out, "wb") as f:
+                f.write(b"a" * 3000)
+            made.append(v["item"])
+            return out
+        self.made = made
+        for p in (mock.patch.object(catfin_cast.Speaker, "make", staticmethod(make)), mock.patch.object(catfin_cast, "SYNC_EVERY", 0.2),
+                  mock.patch.object(catfin_cast, "SETTLE", 0.5)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def apart(self):
+        """How far the sound is ahead of where it should be, in seconds, as the stand-ins themselves count."""
+        return self.nest.position() - self.tv.position() - self.agent.session.delay
+
+    def close_and_stays(self, within, seconds=10):
+        """Together within that many seconds by `seconds`, and still a second later."""
+        return wait(lambda: abs(self.apart()) < within, seconds) and (time.sleep(1) or abs(self.apart()) < within)
+
+    def together(self, n=1, **q):
+        self.ask("load", item=self.iid(n), device="tv", **q)
+        self.ask("sound", device="nest")  # (straight after: still the start of the video)
+        self.assertTrue(wait(lambda: self.ask("status")["state"] == "playing" and self.nest.state == "PLAYING"), self.agent.handle({"do": "status"}))
+
+    def test_both_start_at_the_same_second_and_the_tv_is_quiet(self):
+        db.run("INSERT INTO state (user, item_id, position, duration, updated_at) VALUES ('me', ?, 200, 600, 1)", (self.iid(1),))
+        self.together()
+        self.assertEqual(self.nest.media["contentType"], "audio/mp4")
+        self.assertEqual(self.nest.fetched[self.nest.media["contentId"]][:2], (206, 100))
+        self.assertTrue(self.tv.stream["muted"])
+        self.assertEqual(self.tv.volume["muted"], False)  # the TV itself is left as it was
+        self.assertLess(abs(self.apart()), 0.1)
+        s = self.ask("status")
+        self.assertEqual((s["sound"]["name"], s["volume"]), ("Kitchen", 0.5))
+        self.ask("volume", level=0.3)  # the volume buttons work the speaker now
+        self.assertTrue(wait(lambda: self.nest.volume["level"] == 0.3))
+        self.assertEqual(self.tv.volume["level"], 0.5)
+
+    def test_a_speaker_that_runs_fast_is_held_back(self):
+        self.nest.speed = 1.03  # far more than a real one drifts, so the test is short
+        self.together(position=0)
+        self.assertTrue(wait(lambda: "SET_PLAYBACK_RATE" in self.nest.heard, 8))
+        self.assertTrue(self.close_and_stays(0.1))
+        self.assertNotIn("SEEK", self.nest.heard)  # caught up without a jump: nothing to hear
+
+    def test_a_speaker_without_speeds_jumps_and_learns_how_far(self):
+        self.nest.can_rate, self.nest.seek_cost = False, 0.4
+        self.together(position=0)
+        with self.nest.lock:
+            self.nest._at(self.nest.position() + 0.5, "PLAYING")  # half a second ahead
+        self.assertTrue(wait(lambda: self.nest.heard.count("SEEK") >= 1, 8))
+        self.assertTrue(self.close_and_stays(0.15))
+        self.assertGreater(self.agent.session.speaker.lag, 0.25)  # it learned that a jump costs about 0.4 s
+
+    def test_pause_seek_and_play_are_followed(self):
+        self.together(position=0)
+        self.ask("pause")
+        self.assertTrue(wait(lambda: self.nest.state == "PAUSED"))
+        self.ask("seek", position=300)
+        self.ask("play")
+        self.assertTrue(wait(lambda: self.nest.state == "PLAYING" and abs(self.apart()) < 0.15, 8), self.apart())
+        self.assertGreaterEqual(self.nest.position(), 300)
+
+    def test_the_delay_is_kept_for_the_pair(self):
+        self.together(position=0)
+        self.ask("sound", delay=250)  # the speaker is heard a quarter second later than the TV shows
+        self.assertTrue(wait(lambda: abs(self.nest.position() - self.tv.position() - 0.25) < 0.1, 8))
+        self.ask("stop")
+        self.agent.session.join(5)
+        self.together(2, position=0)  # the next evening: the same speaker, the same delay, without asking
+        self.assertEqual(self.ask("status")["sound"]["delay"], 250)
+        self.ask("sound", device=None)  # back on the TV
+        self.assertTrue(wait(lambda: not self.tv.stream["muted"] and self.nest.app is None))
+        self.assertIsNone(self.ask("status")["sound"])
+
+    def test_the_next_episode_comes_on_the_speaker_too(self):
+        self.together(position=0)
+        with self.tv.lock:
+            self.tv._at(599.9, "PLAYING")
+        self.assertTrue(wait(lambda: self.ask("status")["item"] == self.iid(2) and self.nest.state == "PLAYING" and self.tv.state == "PLAYING", 10))
+        self.assertTrue(self.tv.stream["muted"])
+        self.assertLess(abs(self.apart()), 0.15)
+        self.assertIn(self.iid(2), self.made)
+
+    def test_a_speaker_that_goes_away_gives_the_sound_back(self):
+        self.together(position=0)
+        self.agent.session.speaker.device["port"] = 9  # unplugged: nobody answers there any more
+        self.nest.drop()
+        with mock.patch.object(catfin_cast, "LOST_FOR", 1):
+            self.assertTrue(wait(lambda: not self.tv.stream["muted"], 10))
+        s = self.ask("status")
+        self.assertIsNone(s["sound"])
+        self.assertIn("Kitchen", s["note"])
+        self.assertEqual(s["state"], "playing")
+
+    def test_a_speaker_that_is_off_never_holds_the_picture(self):
+        devices = json.loads(db.get_meta("cast_devices"))
+        devices[1]["port"] = 9  # unplugged
+        db.set_meta("cast_devices", json.dumps(devices))
+        self.ask("load", item=self.iid(1), device="tv", position=0)
+        self.ask("sound", device="nest")
+        self.assertTrue(wait(lambda: self.ask("status")["state"] == "playing" and self.ask("status")["sound"] is None, 10))
+        self.assertIn("doesn’t answer", self.ask("status")["note"])
+        self.assertFalse(self.tv.stream["muted"])
 
 
 if __name__ == "__main__":

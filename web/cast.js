@@ -46,6 +46,7 @@ window.Cast = (() => {
       }
     }
     run();
+    if (s && s.note && s.note !== (was && was.note)) Catfin.toast(Catfin.esc(s.note), 6000);  // (the sound came back to the TV)
     if (was && !s) {
       const e = r.ended || {};
       if (e.why) Catfin.toast(Catfin.esc(e.why), 6000);
@@ -169,11 +170,43 @@ window.Cast = (() => {
       look();
     });
   }
-  // While it plays there: 'here' (carry on on this device), 'stop', or null
+  // While it plays there: 'here' (carry on on this device), 'stop', or null. Also where its sound comes out.
   function leave() {
     return Catfin.sheet('Playing on ' + s.device.name, (box, close) => {
-      box.innerHTML = '<div class="sheet-btns"><button class="btn" data-v="stop">Stop</button><button class="btn main" data-v="here">Carry on here</button></div>';
-      box.querySelectorAll('[data-v]').forEach((b) => b.addEventListener('click', () => close(b.dataset.v)));
+      const where = s.sound ? s.sound.name : 'the TV';
+      box.innerHTML = '<ul class="choices plain"><li><button data-v="sound"><span>Sound on ' + Catfin.esc(where) + '<small>Play the sound on a speaker instead</small></span></button></li></ul>' +
+        '<div class="sheet-btns"><button class="btn" data-v="stop">Stop</button><button class="btn main" data-v="here">Carry on here</button></div>';
+      box.querySelectorAll('[data-v]').forEach((b) => b.addEventListener('click', () => {
+        if (b.dataset.v === 'sound') { close(null); sound(); } else close(b.dataset.v);
+      }));
+    });
+  }
+  // The picture on the TV, the sound on a speaker (a Nest): the server keeps the two together.
+  function sound() {
+    return Catfin.sheet('Where the sound plays', (box, close) => {
+      const look = async () => {
+        box.innerHTML = '<p class="cast-wait"><span class="dot"></span>Looking for speakers at home…</p>';
+        let list = [];
+        try { list = ((await Catfin.get('/api/cast/devices', 30000)).devices || []).filter((d) => s && d.id !== s.device.id); } catch (_) { /* none, then */ }
+        if (!s) return close(null);
+        const on = s.sound && s.sound.id;
+        const row = (id, name, note) => '<li><button data-id="' + Catfin.esc(id) + '" class="' + ((on || '') === id ? 'on' : '') + '"><span>' + Catfin.esc(name) +
+          (note ? '<small>' + Catfin.esc(note) + '</small>' : '') + '</span>' + I('check') + '</button></li>';
+        box.innerHTML = '<ul class="choices plain">' + row('', 'The TV itself') + list.map((d) => row(d.id, d.name, d.model !== d.name ? d.model : '')).join('') + '</ul>' +
+          (on ? '<div class="delay"><p>The speaker is heard <b>' + (s.sound.delay / 1000).toFixed(2) + ' s</b> after the picture.</p>' +
+            '<div class="sheet-btns"><button class="btn" data-d="-20">Sound earlier</button><button class="btn" data-d="20">Sound later</button></div></div>' : '') +
+          '<div class="sheet-btns"><button class="btn" data-a="no">Done</button></div>';
+        box.querySelectorAll('[data-id]').forEach((b) => b.addEventListener('click', async () => {
+          try { await send('sound', { device: b.dataset.id || null }); } catch (e) { Catfin.toast(Catfin.esc(e.message)); }
+          look();
+        }));
+        box.querySelectorAll('[data-d]').forEach((b) => b.addEventListener('click', async () => {
+          try { await send('sound', { delay: s.sound.delay - Number(b.dataset.d) }); } catch (e) { Catfin.toast(Catfin.esc(e.message)); }
+          look();
+        }));
+        box.querySelector('[data-a=no]').addEventListener('click', () => close(null));
+      };
+      look();
     });
   }
 

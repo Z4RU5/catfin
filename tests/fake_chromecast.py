@@ -18,8 +18,11 @@ import castv2  # noqa: E402
 
 
 class FakeChromecast:
-    def __init__(self, port=0, tls=None, speed=1.0, log=None):
+    def __init__(self, port=0, tls=None, speed=1.0, log=None, can_rate=True, seek_cost=0.0):
+        # speed: its clock against the real one (a speaker that runs a little fast); can_rate: does it take SET_PLAYBACK_RATE;
+        # seek_cost: seconds it stands still after a jump, finding the place
         self.tls, self.speed, self.log = tls, speed, log or (lambda *a: None)
+        self.can_rate, self.seek_cost, self.rate, self.stream = can_rate, seek_cost, 1.0, {"level": 1.0, "muted": False}
         self.server = socket.create_server(("127.0.0.1", port))
         self.port = self.server.getsockname()[1]
         self.lock = threading.RLock()
@@ -51,7 +54,7 @@ class FakeChromecast:
             self._tell_device()
 
     def position(self):
-        return self.pos + ((time.monotonic() - self.t) * self.speed if self.state == "PLAYING" else 0)
+        return self.pos + (max(0.0, time.monotonic() - self.t) * self.speed * self.rate if self.state == "PLAYING" else 0)
 
     # --- the wire
     def _accept(self):
@@ -95,7 +98,9 @@ class FakeChromecast:
     def _tell_media(self, c=None, rid=0, full=False):
         if not self.app:
             return
-        st = {"mediaSessionId": self.media_id, "playerState": self.state, "currentTime": self.position(), "playbackRate": 1, "activeTrackIds": self.tracks}
+        finding = self.state == "PLAYING" and time.monotonic() < self.t  # (after a jump, while it finds the place)
+        st = {"mediaSessionId": self.media_id, "playerState": "BUFFERING" if finding else self.state, "currentTime": self.position(), "playbackRate": self.rate,
+              "activeTrackIds": self.tracks, "volume": dict(self.stream)}
         if self.state == "IDLE" and self.reason:
             st["idleReason"] = self.reason
         if full:
@@ -150,6 +155,7 @@ class FakeChromecast:
             if not ok:
                 return self._send(c, dest, src, ns, {"type": "LOAD_FAILED", "requestId": rid})
             self.media, self.media_id, self.tracks, self.reason = md, self.media_id + 1, m.get("activeTrackIds", []), None
+            self.rate, self.stream = 1.0, {"level": 1.0, "muted": False}
             self._at(m.get("currentTime", 0), "PLAYING" if m.get("autoplay", True) else "PAUSED")
             return self._tell_media(c, rid, True)
         if kind == "GET_STATUS":
@@ -161,7 +167,15 @@ class FakeChromecast:
         elif kind == "PAUSE":
             self._at(self.position(), "PAUSED")
         elif kind == "SEEK":
-            self._at(m["currentTime"], self.state)
+            self._at(m["currentTime"], "PLAYING" if m.get("resumeState") == "PLAYBACK_START" else self.state)
+            self.t += self.seek_cost
+        elif kind == "SET_PLAYBACK_RATE":
+            if not self.can_rate:
+                return self._send(c, dest, src, ns, {"type": "INVALID_REQUEST", "requestId": rid, "reason": "INVALID_COMMAND"})
+            self._at(self.position(), self.state)
+            self.rate = m["playbackRate"]
+        elif kind == "SET_VOLUME":
+            self.stream.update(m["volume"])
         elif kind == "EDIT_TRACKS_INFO":
             self.tracks = m["activeTrackIds"]
         self._tell_media(c, rid)
