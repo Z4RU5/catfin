@@ -530,7 +530,9 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
             made.append(v["item"])
             return out
         self.made = made
+        self.ready = True  # has "Get ready" made the sound file already
         for p in (mock.patch.object(catfin_cast.Speaker, "make", staticmethod(make)), mock.patch.object(catfin_cast, "SYNC_EVERY", 0.2),
+                  mock.patch.object(catfin_cast.Speaker, "made", staticmethod(lambda data, v: self.ready)),
                   mock.patch.object(catfin_cast, "SETTLE", 0.5)):
             p.start()
             self.addCleanup(p.stop)
@@ -640,6 +642,105 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         self.assertTrue(wait(lambda: self.ask("status")["state"] == "playing" and self.ask("status")["sound"] is None, 10))
         self.assertIn("doesn’t answer", self.ask("status")["note"])
         self.assertFalse(self.tv.stream["muted"])
+
+    def test_without_the_sound_file_the_picture_starts_at_once(self):
+        self.ready = False
+        slow = catfin_cast.Speaker.make
+
+        def make(data, v, gentle=False):
+            time.sleep(1.5)  # (the file being made)
+            return slow(data, v, gentle)
+        with mock.patch.object(catfin_cast.Speaker, "make", staticmethod(make)):
+            self.ask("load", item=self.iid(1), device="tv", position=0)
+            self.ask("sound", device="nest")
+            self.assertTrue(wait(lambda: self.tv.state == "PLAYING", 3))
+            self.assertFalse(self.tv.stream["muted"])  # its own sound, meanwhile
+            self.assertEqual(self.ask("status")["sound"]["state"], "making")
+            self.assertTrue(wait(lambda: self.nest.state == "PLAYING" and self.tv.stream["muted"], 10))
+        self.assertTrue(self.close_and_stays(0.15))
+
+    def test_a_restart_stops_the_tv_and_the_speaker(self):
+        self.together(position=0)
+        self.agent.stop_all()
+        self.assertIsNone(self.tv.app)
+        self.assertIsNone(self.nest.app)
+
+    def test_left_playing_by_an_agent_before_this_one(self):
+        db.set_meta("cast_sound", json.dumps({"tv": {"id": "nest"}}))
+        for fake, url in ((self.tv, "http://10.0.0.2:%d/x/video" % catfin_cast.PORT), (self.nest, "http://10.0.0.2:%d/y/sound" % catfin_cast.PORT)):
+            with fake.lock:  # (an agent before this one started these, and is gone without a word)
+                fake.app = {"appId": catfin_cast.APP, "sessionId": "old", "transportId": "old"}
+                fake.media, fake.media_id, fake.state = {"contentId": url, "duration": 600}, 1, "PLAYING"
+        other = FakeChromecast()  # a speaker playing something else of the same kind: not ours, left alone
+        self.addCleanup(other.server.close)
+        with other.lock:
+            other.app = {"appId": catfin_cast.APP, "sessionId": "theirs", "transportId": "theirs"}
+            other.media, other.media_id, other.state = {"contentId": "http://music.example/a.mp3", "duration": 600}, 1, "PLAYING"
+        db.set_meta("cast_devices", json.dumps(json.loads(db.get_meta("cast_devices")) + [{"id": "radio", "name": "Radio", "model": "", "host": "127.0.0.1", "port": other.port}]))
+        db.set_meta("cast_sound", json.dumps({"tv": {"id": "nest"}, "tv2": {"id": "radio"}}))
+        catfin_cast.leftovers(catfin_cast.Agent(self.data, "me"))
+        self.assertTrue(wait(lambda: self.tv.app is None and self.nest.app is None))
+        self.assertIsNotNone(other.app)
+
+    def test_measuring_the_delay(self):
+        self.together(position=100)
+        video = os.path.join(self.data, "converted", "measure.mp4")
+        with open(video, "wb") as f:
+            f.write(b"m" * 4000)
+        with mock.patch.object(catfin_cast.sound, "measuring", lambda data: (video, None)):
+            self.ask("measure")
+        self.assertTrue(wait(lambda: self.ask("status")["item"] == "measure" and self.tv.media["metadata"]["title"].startswith("Measuring") and
+                             self.nest.state == "PLAYING" and self.tv.state == "PLAYING"))
+        time.sleep(0.5)
+        self.assertFalse(self.tv.stream["muted"])  # both are heard while it is measured
+        self.assertIn("measure", self.made)
+        self.ask("sound", delay=180)  # what the phone worked out
+        self.ask("measured")
+        self.assertTrue(wait(lambda: self.ask("status")["item"] == self.iid(1) and self.nest.state == "PLAYING" and self.tv.stream["muted"]))
+        self.assertGreaterEqual(self.tv.position(), 100)
+        self.assertEqual(self.ask("status")["sound"]["delay"], 180)
+        self.assertEqual(self.place(1)["position"] >= 100, True)
+        self.assertIsNone(db.row("SELECT 1 FROM state WHERE item_id='measure'"))
+
+
+class SoundFiles(unittest.TestCase):
+    """The sound alone is made ahead, during "Get ready", once a speaker is paired."""
+
+    def setUp(self):
+        self.data = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.data, True)
+        os.makedirs(os.path.join(self.data, "converted"))
+        db.open_db(os.path.join(self.data, "catfin.db"))
+        self.addCleanup(db.close)
+        db.run("INSERT INTO items (id, kind, key, title, sort_title, added_at) VALUES ('i', 'film', 'k', 'x', 'x', 0)")
+        for fid in ("a", "b"):
+            with open(os.path.join(self.data, "converted", fid + ".mp4"), "wb") as f:
+                f.write(b"v")
+            db.run("INSERT INTO files (id, item_id, rel_path, role, status, play_path) VALUES (?, 'i', ?, 'video', 'converted', ?)", (fid, fid, "converted/%s.mp4" % fid))
+        self.made = []
+
+        def ffmpeg(args, gentle):
+            self.made.append(args[1])
+            with open(args[-1], "wb") as f:
+                f.write(b"s")
+        p = mock.patch.object(catfin_cast.sound, "_ffmpeg", ffmpeg)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_only_with_a_speaker_and_once(self):
+        sound = catfin_cast.sound
+        self.assertFalse(sound.backfill(self.data))  # no speaker paired: nothing is made
+        db.set_meta("cast_sound", json.dumps({"tv": {"id": "nest"}}))
+        self.assertTrue(sound.backfill(self.data))
+        self.assertTrue(sound.backfill(self.data))
+        self.assertFalse(sound.backfill(self.data))
+        self.assertEqual(len(self.made), 2)
+        self.assertEqual(sorted(n for n in os.listdir(os.path.join(self.data, "converted")) if "sound" in n), ["a.sound.m4a", "b.sound.m4a"])
+        time.sleep(0.01)
+        with open(os.path.join(self.data, "converted", "a.mp4"), "wb") as f:  # a new copy (another soundtrack): made again
+            f.write(b"w")
+        self.assertTrue(sound.backfill(self.data))
+        self.assertEqual(len(self.made), 3)
 
 
 if __name__ == "__main__":

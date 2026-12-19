@@ -21,10 +21,9 @@ import argparse
 import json
 import os
 import secrets
-import shutil
+import signal
 import socket
 import socketserver
-import subprocess
 import sys
 import threading
 import time
@@ -37,6 +36,7 @@ import cast  # noqa: E402
 import castv2  # noqa: E402
 import db  # noqa: E402
 import probe  # noqa: E402
+import sound  # noqa: E402
 import state  # noqa: E402
 import stream  # noqa: E402
 import tvmenu  # noqa: E402
@@ -46,6 +46,7 @@ MENU = "84912283"     # DashCast: a public receiver that shows the address it is
 NS_MENU = "urn:x-cast:com.madmod.dashcast"
 PORT = 8197
 DEVICE = "Chromecast"  # how its saves are marked (state.device)
+MEASURE = "measure"   # the item that is the clip for measuring a speaker's delay (sound.measuring())
 SAVE_EVERY, ASK_EVERY, PING_EVERY = 10, 5, 5
 SILENT = 20           # seconds without a word from the device: the connection is dead
 LAUNCH_TAKES = 8      # seconds in which an app that was asked for may still appear
@@ -271,6 +272,7 @@ class Session(threading.Thread):
         self.menu = tvmenu.Menu(agent.data, agent.user, self.play_here)
         self.files = None
         self.speaker, self.delay, self.hold, self.quiet, self.note, self.kick = None, 0.0, False, False, None, False
+        self.measuring, self.back = False, None
         self.moved = 0
         if iid:
             self.load(iid, position)  # refuses before anything starts
@@ -280,7 +282,9 @@ class Session(threading.Thread):
 
     # --- what is playing
     def load(self, iid, position=None, paused=False):
-        v = source(self.agent.data, self.agent.user, iid, self.device["model"])
+        self._show(source(self.agent.data, self.agent.user, iid, self.device["model"]), position, paused)
+
+    def _show(self, v, position=None, paused=False):
         with self.lock:
             self.save()
             self.v, self.phase, self.media, self.started, self.last = v, "loading", None, False, None
@@ -289,9 +293,10 @@ class Session(threading.Thread):
             self.autoplay, self.load_id, self.since = not paused, None, time.monotonic()
             if self.files:
                 self.at = self.files.show(v)
-            if self.speaker:  # the picture waits, paused, until the speaker has the sound at the same second
-                self.hold, self.hold_since, self.autoplay = self.autoplay, time.monotonic(), False
-                self.speaker.prepare(v)
+            if self.speaker:
+                if Speaker.made(self.agent.data, v):  # the picture waits, paused, until the speaker has the sound at the same second
+                    self.hold, self.hold_since, self.autoplay = self.autoplay, time.monotonic(), False
+                self.speaker.prepare(v)  # (else the picture starts with the TV's sound, and the speaker takes it over once it can)
             if self.want != APP:  # from the menu
                 self._switch(APP)
                 self.agent.give_sound(self)
@@ -320,6 +325,7 @@ class Session(threading.Thread):
                 self.speaker.end()
                 self.files.sounds = {}
             self.speaker, self.hold, self.quiet, self.kick, self.note = None, False, False, False, None
+            self.measuring, self.back = False, None
             self.v = None
             self.files.hide()
             self.touched = time.monotonic()
@@ -356,7 +362,7 @@ class Session(threading.Thread):
 
     def save(self):
         """The place, as the player saves it. A busy database only costs this one save."""
-        if not self.v or not self.started:
+        if not self.v or not self.started or self.v["item"] == MEASURE:
             return
         self.saved_t = time.monotonic()
         try:
@@ -475,7 +481,7 @@ class Session(threading.Thread):
             self.delay, self.note = float(delay), None
             self.speaker = Speaker(self, device)
             self.speaker.start()
-            if self.load_id is None and self.autoplay:  # the video hasn't been sent yet: both start together
+            if self.load_id is None and self.autoplay and Speaker.made(self.agent.data, self.v):  # not sent yet: both start together
                 self.hold, self.hold_since, self.autoplay = True, time.monotonic(), False
             self.speaker.prepare(self.v)  # (else the picture plays on with its own sound until the speaker joins in)
 
@@ -494,8 +500,33 @@ class Session(threading.Thread):
         self.note = why
         self._quieten(False)
 
+    def measure(self):
+        """Plays the measuring clip: the TV clicks low on every whole second, the speaker high on every half second, both
+        heard at once; the phone works out how far apart they are (cast.js) and sends the delay."""
+        if not self.speaker:
+            raise Refused("Choose the speaker first.")
+        video, _ = sound.measuring(self.agent.data)
+        with self.lock:
+            if self.v and self.v["item"] != MEASURE:
+                self.back = (self.v["item"], self.position())
+            self.measuring = True
+            self._show({"item": MEASURE, "file": "measure", "title": "Measuring the sound", "label": "Clicks from the TV and the speaker",
+                        "path": video, "mime": "video/mp4", "stamp": stamp(video), "duration": sound.CLIP, "subs": [], "sub": None,
+                        "poster": None, "art": None, "next": None, "position": 0, "watched": False}, 0)
+            self._quieten(False)
+
+    def measured(self):
+        """Back to what played before the measuring, where it was."""
+        with self.lock:
+            self.measuring, back, self.back = False, self.back, None
+            if back:
+                self.load(back[0], back[1])
+            elif self.v and self.v["item"] == MEASURE:
+                self.video_over()
+
     def _quieten(self, on):
         """The TV's own sound off while the speaker has it (the video's volume, not the TV's: that stays as it was)."""
+        on = on and not self.measuring  # (both are heard while the delay is measured)
         if on == self.quiet:
             return
         self.quiet = on
@@ -526,8 +557,7 @@ class Session(threading.Thread):
             elif now - self.hold_since > SOUND_WITHIN:
                 k.end("%s took too long, so the sound stays on the TV." % k.device["name"])
             return
-        if k.ready():
-            self._quieten(True)
+        self._quieten(k.ready())  # (a new video starts with the TV's sound until the speaker has it too)
         k.follow(now)
 
     def next(self):
@@ -794,31 +824,12 @@ MOVES = ("PLAY", "PAUSE", "SEEK", "SET_PLAYBACK_RATE", "LOAD")
 
 
 def sound_of(data, v, gentle=False):
-    """The video's sound alone, as a file a speaker plays (AAC stereo in M4A), made once per copy of the video and kept
-    beside the converted files. Its second 0 is the video's second 0."""
-    out = os.path.join(data, "converted", "%s.sound.m4a" % v["file"])
+    """The video's sound alone, as a file the speaker plays (sound.py); made now if "Get ready" hasn't made it yet."""
     try:
-        if os.stat(out).st_mtime_ns >= v["stamp"][0]:
-            return out
-    except OSError:
-        pass
-    exe = shutil.which("ffmpeg")
-    if not exe:
-        raise Refused("The server has no ffmpeg to take the sound out of the video.")
-    tmp = out + ".tmp"
-    # aresample: silence in front where the sound starts after the picture, so both count from the same second 0
-    r = subprocess.run([exe, "-hide_banner", "-v", "error", "-nostdin", "-y", "-i", v["path"], "-map", "0:a:0", "-vn", "-sn", "-dn",
-                        "-af", "aresample=async=1:first_pts=0", "-ac", "2", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-                        "-f", "mp4", tmp], capture_output=True, timeout=900, preexec_fn=(lambda: os.nice(10)) if gentle else None)
-    if r.returncode:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        print("making the sound: %s" % r.stderr.decode("utf-8", "replace")[-400:], file=sys.stderr, flush=True)
-        raise Refused("The sound couldn’t be taken out of this video.")
-    os.replace(tmp, out)
-    return out
+        return sound.make(data, v["file"], v["path"], gentle)
+    except OSError as e:
+        print("making the sound: %s" % e, file=sys.stderr, flush=True)
+        raise Refused("The sound couldn’t be taken out of this video.") from e
 
 
 class Speaker(threading.Thread):
@@ -826,6 +837,7 @@ class Speaker(threading.Thread):
     this thread owns the connection to the speaker. Both work under the Session's lock."""
 
     make = staticmethod(sound_of)  # (the tests have no ffmpeg)
+    made = staticmethod(lambda data, v: sound.fresh(data, v["file"], v["path"]))
 
     def __init__(self, session, device):
         super().__init__(daemon=True, name="cast-sound")
@@ -1184,6 +1196,17 @@ class Agent:
     def status(self):
         return self.session.report() if self.session else {"available": True, "session": None, "menu": None}
 
+    def stop_all(self, seconds=8):
+        """Ends what plays and waits until the TV and the speaker have been told (their threads see them off)."""
+        s = self.session
+        if not s or not s.is_alive():
+            return
+        k = s.speaker
+        s.end("Casting restarted on the server.")
+        s.join(seconds)
+        if k:
+            k.join(seconds)
+
     def running(self, q):
         """The session on the Chromecast that is meant (none named: whichever there is)."""
         s = self.session
@@ -1290,7 +1313,7 @@ class Agent:
                         raise Refused("Nothing is playing on a Chromecast.")
                     s.unattended, s.touched = 0, time.monotonic()
                     {"play": s.play, "pause": s.pause, "next": s.next, "stop": s.video_over, "seek": lambda: s.seek(q.get("position")),
-                     "volume": lambda: s.set_volume(q.get("level"), q.get("muted")), "subs": lambda: s.set_subs(q.get("lang")), "sound": lambda: self.sound(s, q)}[do]()
+                     "volume": lambda: s.set_volume(q.get("level"), q.get("muted")), "subs": lambda: s.set_subs(q.get("lang")), "sound": lambda: self.sound(s, q), "measure": s.measure, "measured": s.measured}[do]()
             return self.status()
         except Refused as e:
             return {**self.status(), "error": str(e)}
@@ -1324,6 +1347,47 @@ def serve(agent, path):
         server.serve_forever()
 
 
+def leftovers(agent):
+    """At the start: a TV or speaker still playing something of an agent before this one (stopped without a word, or a
+    restart) is stopped. Only what this server gave it, by its address and port."""
+    pairs = []
+    try:
+        for tv, v in json.loads(db.get_meta("cast_sound") or "{}").items():
+            pairs += [tv, (v or {}).get("id")]
+    except ValueError:
+        return
+    for d in agent.remembered():
+        if d["id"] not in pairs:
+            continue
+        try:
+            channel = castv2.Channel(d["host"], d["port"], timeout=3)
+        except OSError:
+            continue
+        try:
+            channel.send(castv2.PLATFORM, castv2.NS_CONNECTION, {"type": "CONNECT", "origin": {}})
+            channel.send(castv2.PLATFORM, castv2.NS_RECEIVER, {"type": "GET_STATUS", "requestId": 1})
+            ours, app, end = ":%d/" % agent.port, None, time.monotonic() + 4
+            while time.monotonic() < end:
+                for _src, _dest, ns, m in channel.poll(0.3):
+                    if ns == castv2.NS_RECEIVER and m.get("type") == "RECEIVER_STATUS" and not app:
+                        app = next((a for a in (m.get("status") or {}).get("applications") or [] if a.get("appId") == APP), None)
+                        if not app:
+                            return
+                        channel.send(app["transportId"], castv2.NS_CONNECTION, {"type": "CONNECT", "origin": {}})
+                        channel.send(app["transportId"], castv2.NS_MEDIA, {"type": "GET_STATUS", "requestId": 2})
+                    elif ns == castv2.NS_MEDIA and m.get("type") == "MEDIA_STATUS" and app:
+                        if any(ours in ((st.get("media") or {}).get("contentId") or "") for st in m.get("status") or []):
+                            print("stopping what was left playing on %s" % d["name"], flush=True)
+                            channel.send(castv2.PLATFORM, castv2.NS_RECEIVER, {"type": "STOP", "sessionId": app["sessionId"], "requestId": 3})
+                            channel.poll(0.5)
+                        end = 0
+                        break
+        except OSError:
+            pass
+        finally:
+            channel.close()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Catfin's cast agent")
     ap.add_argument("--config", default="/etc/catfin/config.json")
@@ -1332,7 +1396,14 @@ def main(argv=None):
         conf = json.load(f)
     data = conf.get("data", "/srv/data/catfin")
     db.open_db(os.path.join(data, "catfin.db"))
-    serve(Agent(data, conf["owner_login"].lower()), cast.SOCKET)
+    agent = Agent(data, conf["owner_login"].lower())
+    threading.Thread(target=lambda: (leftovers(agent), db.close()), daemon=True, name="cast-leftovers").start()
+
+    def stop(*_):  # (systemd's stop, a restart, a deploy): the TV and the speaker stop too, never one without the other
+        agent.stop_all()
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    serve(agent, cast.SOCKET)
 
 
 if __name__ == "__main__":

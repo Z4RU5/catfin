@@ -209,7 +209,9 @@ window.Cast = (() => {
         const row = (id, name, note) => '<li><button data-id="' + Catfin.esc(id) + '" class="' + ((on || '') === id ? 'on' : '') + '"><span>' + Catfin.esc(name) +
           (note ? '<small>' + Catfin.esc(note) + '</small>' : '') + '</span>' + I('check') + '</button></li>';
         box.innerHTML = '<ul class="choices plain">' + row('', 'The TV itself') + list.map((d) => row(d.id, d.name, d.model !== d.name ? d.model : '')).join('') + '</ul>' +
-          (on ? '<div class="delay"><p>The speaker is heard <b>' + (s.sound.delay / 1000).toFixed(2) + ' s</b> after the picture.</p>' +
+          (on ? '<div class="delay"><p>' + (s.sound.state === 'making' ? 'Preparing the sound for ' + Catfin.esc(s.sound.name) + '… The TV plays it meanwhile.' :
+            'The speaker plays <b>' + (s.sound.delay / 1000).toFixed(2) + ' s</b> ahead, for the time it takes to be heard.') + '</p>' +
+            '<div class="sheet-btns"><button class="btn main" data-a="measure">' + I('volume') + 'Measure with this phone</button></div>' +
             '<div class="sheet-btns"><button class="btn" data-d="-20">Sound earlier</button><button class="btn" data-d="20">Sound later</button></div></div>' : '') +
           '<div class="sheet-btns"><button class="btn" data-a="no">Done</button></div>';
         box.querySelectorAll('[data-id]').forEach((b) => b.addEventListener('click', async () => {
@@ -221,9 +223,116 @@ window.Cast = (() => {
           look();
         }));
         box.querySelector('[data-a=no]').addEventListener('click', () => close(null));
+        const m = box.querySelector('[data-a=measure]');
+        if (m) m.addEventListener('click', () => measure(box).then(look));
       };
       look();
     });
+  }
+
+  // ---------- measuring how much later the speaker is heard
+  // The server plays a clip: the TV clicks low (1 kHz) on every whole second, the speaker high (3 kHz) on every half
+  // second, each through its own player, kept together as a film's sound is. This phone listens to both at once, where
+  // its owner sits; how far the high clicks are from half a second after the low ones is what the speaker is late (or
+  // early). Twice: the second time only checks the first.
+  const LOW = 1000, HIGH = 3000;
+  function goertzel(x, from, n, f, sr) {
+    const w = 2 * Math.PI * f / sr, c = 2 * Math.cos(w);
+    let a = 0, b = 0;
+    for (let i = from; i < from + n; i++) { const t = x[i] + c * a - b; b = a; a = t; }
+    return a * a + b * b - c * a * b;
+  }
+  // When a click starts, in seconds after a whole second of the recording, and how clearly it stands out
+  function onset(x, sr, f) {
+    const n = Math.round(sr * 0.01), hop = Math.round(sr * 0.001), bins = 1000;  // 10 ms windows, every 1 ms
+    const fold = new Float64Array(bins), count = new Float64Array(bins);
+    for (let i = 0; i + n <= x.length; i += hop) {
+      const k = Math.floor(((i + n / 2) / sr % 1) * bins);
+      fold[k] += goertzel(x, i, n, f, sr);
+      count[k] += 1;
+    }
+    for (let k = 0; k < bins; k++) fold[k] /= count[k] || 1;
+    let top = 0;
+    for (let k = 1; k < bins; k++) if (fold[k] > fold[top]) top = k;
+    const sorted = Array.from(fold).sort((p, q) => p - q), floor = sorted[bins >> 1];
+    const half = floor + (fold[top] - floor) / 2;
+    let k = top;  // back from the loudest moment to where it rose through half: the start
+    for (let i = 0; i < bins / 2 && fold[(k - 1 + bins) % bins] > half; i++) k = (k - 1 + bins) % bins;
+    const prev = fold[(k - 1 + bins) % bins], at = k - (fold[k] - half) / Math.max(fold[k] - prev, 1e-12);
+    return { at: (at + bins) % bins / bins, clear: fold[top] / Math.max(floor, 1e-12) };
+  }
+  // How much later the speaker is heard than the TV (seconds; below 0: earlier), or null when the clicks weren't clear
+  function apart(x, sr) {
+    const low = onset(x, sr, LOW), high = onset(x, sr, HIGH);
+    if (low.clear < 8 || high.clear < 8) return null;
+    let d = high.at - low.at - 0.5;
+    while (d < -0.5) d += 1;
+    while (d >= 0.5) d -= 1;
+    return d;
+  }
+  async function listen(seconds) {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    try {
+      await ctx.resume();
+      const src = ctx.createMediaStreamSource(stream), proc = ctx.createScriptProcessor(4096, 1, 1), parts = [];
+      let got = 0;
+      const want = Math.round(seconds * ctx.sampleRate);
+      await new Promise((done) => {
+        proc.onaudioprocess = (e) => {
+          if (got >= want) return;
+          parts.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+          got += e.inputBuffer.length;
+          if (got >= want) done();
+        };
+        src.connect(proc);
+        proc.connect(ctx.destination);  // (some browsers only run it when it leads somewhere; it outputs silence)
+      });
+      src.disconnect(); proc.disconnect();
+      const x = new Float32Array(got);
+      let at = 0;
+      for (const p of parts) { x.set(p, at); at += p.length; }
+      return { x, sr: ctx.sampleRate };
+    } finally {
+      stream.getTracks().forEach((t) => t.stop());
+      ctx.close();
+    }
+  }
+  async function measure(box) {
+    const say = (html) => { box.innerHTML = '<p class="cast-wait"><span class="dot"></span>' + html + '</p>'; };
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      Catfin.toast(window.Native ? 'The app can’t use the microphone yet. Open Catfin in Chrome on this phone to measure.' : 'This browser can’t use the microphone.', 7000);
+      return;
+    }
+    say('Starting… Allow the microphone if asked.');
+    try {
+      (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach((t) => t.stop());  // (asks now, not in the middle)
+      await send('measure');
+      const results = [];
+      for (let round = 1; round <= 2; round++) {
+        say('Clicks from the TV and ' + Catfin.esc(s.sound.name) + '. Hold the phone where you sit and keep quiet…');
+        const end = performance.now() + 40e3;
+        while (!(s && s.item === 'measure' && s.state === 'playing' && s.sound && s.sound.state === 'playing')) {
+          if (!s || performance.now() > end) throw new Error('The clicks didn’t start.');
+          await new Promise((r) => setTimeout(r, 500));
+          await refresh();
+        }
+        await new Promise((r) => setTimeout(r, 1500));  // (the two settle into step)
+        const { x, sr } = await listen(10);
+        const d = apart(x, sr);
+        if (d === null) throw new Error('The clicks weren’t clear enough. Turn both up a little, or hold the phone closer, and try again.');
+        results.push(d);
+        if (round === 1 || Math.abs(d) > 0.015) await send('sound', { delay: Math.round(s.sound.delay + d * 1000) });
+        if (round === 1) await send('measure');  // (from the start again, with the new delay)
+      }
+      await send('measured');
+      const left = Math.round(Math.abs(results[1]) * 1000);
+      Catfin.toast('Measured: ' + Catfin.esc(s && s.sound ? s.sound.name : 'the speaker') + ' was ' + Math.round(Math.abs(results[0]) * 1000) + ' ms ' +
+        (results[0] > 0 ? 'late' : 'early') + '. Now ' + left + ' ms apart.', 8000);
+    } catch (e) {
+      try { await send('measured'); } catch (_) { /* nothing was playing any more */ }
+      Catfin.toast(Catfin.esc(e && e.name === 'NotAllowedError' ? 'The microphone wasn’t allowed.' : e.message), 7000);
+    }
   }
 
   // the button at the top of the app
@@ -375,5 +484,5 @@ window.Cast = (() => {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   window.addEventListener('load', () => { document.getElementById('casttop').addEventListener('click', button); refresh(); });
 
-  return { refresh, send, load, video, choose, leave, setVolume, louder, disconnect, remote, menu: ours, ready: () => !!s || (available && !!connected()), session: () => s, available: () => available, onChange: (fn) => { listener = fn; } };
+  return { apart, refresh, send, load, video, choose, leave, setVolume, louder, disconnect, remote, menu: ours, ready: () => !!s || (available && !!connected()), session: () => s, available: () => available, onChange: (fn) => { listener = fn; } };
 })();
