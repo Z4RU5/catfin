@@ -274,6 +274,7 @@ class Session(threading.Thread):
         self.speaker, self.delay, self.hold, self.quiet, self.note, self.kick = None, 0.0, False, False, None, False
         self.measuring, self.back = False, None
         self.still, self.go_t, self.paused_by_hand = False, 0.0, False  # still: the phone is listening (no corrections)
+        self.heard = []  # how far apart the speaker said it was from where it should be, while the phone listened (s)
         self.moved = 0
         if iid:
             self.load(iid, position)  # refuses before anything starts
@@ -396,7 +397,8 @@ class Session(threading.Thread):
                     "volume": k.volume if k else self.volume, "muted": k.muted if k else self.muted, "art": v["art"], "subs": on["lang"] if on else None,
                     "subs_label": on["label"] if on else None, "note": self.note,
                     "sound": {"id": k.device["id"], "name": k.device["name"], "state": k.phase, "delay": round(self.delay * 1000),
-                              "apart": round((k.position() - self.target()) * 1000) if k.ready() and self.phase == "playing" else None} if k else None}
+                              "apart": round((k.position() - self.target()) * 1000) if k.ready() and self.phase == "playing" else None,
+                              "heard": self.mean_heard()} if k else None}
 
     # --- talking to it
     def _send(self, dest, ns, **body):
@@ -513,7 +515,7 @@ class Session(threading.Thread):
             if self.v and self.v["item"] != MEASURE:
                 self.back = (self.v["item"], self.position())
             self.measuring = True
-            self._show({"item": MEASURE, "file": "measure3", "title": "Measuring the sound", "label": "Clicks from the TV and the speaker",
+            self._show({"item": MEASURE, "file": "measure4", "title": "Measuring the sound", "label": "Clicks from the TV and the speaker",
                         "path": video, "mime": "video/mp4", "stamp": stamp(video), "duration": sound.CLIP, "subs": [], "sub": None,
                         "poster": None, "art": None, "next": None, "position": 0, "watched": False}, 0)
             self._quieten(False)
@@ -528,9 +530,21 @@ class Session(threading.Thread):
                 self.video_over()
 
     def listen(self, on):
-        """The phone listens now (on) or is done: meanwhile the speaker is left as it is, as a correction would be heard."""
+        """The phone listens now (on) or is done: meanwhile the speaker is left as it is, as a correction would be heard,
+        and how far apart the two say they are is noted (self.heard): the phone's answer is on top of that."""
         with self.lock:
+            k = self.speaker
+            if on and k and k.nudge_until:  # (at its own speed while it is heard)
+                k.nudge_until = 0
+                k.set_rate(1.0)
+            if on:
+                self.heard = []
             self.still = bool(on) and self.measuring
+            if not on and self.heard:
+                print("while the phone listened the two said they were %d ms apart (%d looks)" % (self.mean_heard(), len(self.heard)), flush=True)
+
+    def mean_heard(self):
+        return round(sum(self.heard) / len(self.heard) * 1000) if self.heard else None
 
     def _quieten(self, on):
         """The TV's own sound off while the speaker has it (the video's volume, not the TV's: that stays as it was)."""
@@ -803,13 +817,16 @@ class Session(threading.Thread):
         if self.phase == "paused" and before != "paused":
             self.unattended = 0
             self.save()
-        if first and self.quiet:  # (a new video starts with its sound on)
-            self._media("SET_VOLUME", volume={"muted": True})
+        if first and (self.quiet or self.measuring or self.speaker):  # (a new video may keep the last one's mute: said every time)
+            self._media("SET_VOLUME", volume={"muted": self.quiet, "level": 1.0})
         want = [self.v["sub"]] if self.v["sub"] else []
         if first and st.get("activeTrackIds") is not None and list(st["activeTrackIds"]) != want:
             self._media("EDIT_TRACKS_INFO", activeTrackIds=want, textTrackStyle=TEXT_STYLE)  # chosen while it was starting
 
     def _finished(self):
+        if self.v["item"] == MEASURE:  # (the clip ran out before the phone was done: back to the episode all the same)
+            print("the measuring clip ran out", flush=True)
+            return self.measured()
         self.pos, self.pos_t, self.phase = self.v["duration"] or self.pos, time.monotonic(), "ended"
         self.started = True
         nxt = self.v["next"]
@@ -866,7 +883,7 @@ class Speaker(threading.Thread):
         self.media = self.load_id = self.rate_id = None
         self.phase, self.pos, self.pos_t, self.rate = "making", 0.0, time.monotonic(), 1.0
         self.can_nudge, self.nudge_until, self.lag, self.jumped = True, 0, 0.3, False
-        self.samples, self.settle_until, self.moved = [], 0, 0
+        self.samples, self.settle_until, self.moved, self.noted = [], 0, 0, 0.0
 
     # --- what it plays
     def prepare(self, v):
@@ -990,8 +1007,13 @@ class Speaker(threading.Thread):
             self.seek(s.target(), then_play=True)
             self.phase = "buffering"
             return
-        if now < self.settle_until or self.nudge_until or s.still:
-            return  # (s.still: the phone is listening to the measuring clicks)
+        if s.still:  # the phone is listening to the measuring clicks: only noted
+            if not s.heard or now - self.noted >= 0.5:
+                self.noted = now
+                s.heard.append(self.position(now) - s.target())
+            return
+        if now < self.settle_until or self.nudge_until:
+            return
         apart = self.position(now) - s.target()  # more than 0: the sound is ahead
         if self.jumped:  # how far that jump fell short: the next one goes that much further
             self.lag = max(0.0, min(3.0, self.lag - apart))

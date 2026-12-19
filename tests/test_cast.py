@@ -39,6 +39,11 @@ class Plain:
         return getattr(self.sock, name)
 
 
+def hold_on(seconds):
+    """A real wait (time.sleep itself is shortened for the agent in these tests)."""
+    wait(lambda: False, seconds)
+
+
 def wait(fn, seconds=6):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -587,7 +592,7 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
 
     def close_and_stays(self, within, seconds=10):
         """Together within that many seconds by `seconds`, and still a second later."""
-        return wait(lambda: abs(self.apart()) < within, seconds) and (time.sleep(1) or abs(self.apart()) < within)
+        return wait(lambda: abs(self.apart()) < within, seconds) and (hold_on(1) or abs(self.apart()) < within)
 
     def together(self, n=1, **q):
         self.ask("load", item=self.iid(n), device="tv", **q)
@@ -742,38 +747,51 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
     def test_paused_by_hand_stays_paused(self):
         self.together(position=0)
         self.ask("pause")
-        time.sleep(3)
+        hold_on(3)
         self.assertEqual((self.tv.state, self.nest.state), ("PAUSED", "PAUSED"))
 
     def test_left_alone_while_the_phone_listens(self):
         self.together(position=0)
-        video = os.path.join(self.data, "converted", "measure3.mp4")
+        video = os.path.join(self.data, "converted", "measure4.mp4")
         with open(video, "wb") as f:
             f.write(b"m" * 4000)
         with mock.patch.object(catfin_cast.sound, "measuring", lambda data: (video, None)):
             self.ask("measure")
         self.assertTrue(wait(lambda: self.ask("status")["item"] == "measure" and self.nest.state == "PLAYING" and
                              self.nest.media["metadata"]["title"].startswith("Measuring"), 10))
-        time.sleep(1)
+        hold_on(1)
         self.ask("listen")
         heard = len(self.nest.heard)
         with self.nest.lock:
             self.nest._at(self.nest.position() + 0.5, "PLAYING")  # (would be corrected at once otherwise)
-        time.sleep(2)
+        hold_on(2)
         self.assertEqual(self.nest.heard[heard:], [])
         self.ask("listened")
+        self.assertGreater(self.ask("status")["sound"]["heard"], 250)  # (what it said meanwhile, for the phone; 500 once its word was in)
         self.assertTrue(wait(lambda: len(self.nest.heard) > heard, 5))
+
+    def test_the_clip_running_out_goes_back_to_the_episode(self):
+        self.together(position=100)
+        video = os.path.join(self.data, "converted", "measure4.mp4")
+        with open(video, "wb") as f:
+            f.write(b"m" * 4000)
+        with mock.patch.object(catfin_cast.sound, "measuring", lambda data: (video, None)), mock.patch.object(catfin_cast.sound, "CLIP", 3):
+            self.ask("measure")
+            self.assertTrue(wait(lambda: self.ask("status")["item"] == "measure" and self.tv.media["metadata"]["title"].startswith("Measuring"), 10))
+        with self.tv.lock:
+            self.tv._at(2.9, "PLAYING")  # (the clip's end)
+        self.assertTrue(wait(lambda: (self.ask("status") or {}).get("item") == self.iid(1) and self.tv.state == "PLAYING", 10), self.agent.handle({"do": "status"}))
 
     def test_measuring_the_delay(self):
         self.together(position=100)
-        video = os.path.join(self.data, "converted", "measure3.mp4")
+        video = os.path.join(self.data, "converted", "measure4.mp4")
         with open(video, "wb") as f:
             f.write(b"m" * 4000)
         with mock.patch.object(catfin_cast.sound, "measuring", lambda data: (video, None)):
             self.ask("measure")
         self.assertTrue(wait(lambda: self.ask("status")["item"] == "measure" and self.tv.media["metadata"]["title"].startswith("Measuring") and
                              self.nest.state == "PLAYING" and self.tv.state == "PLAYING"))
-        time.sleep(0.5)
+        hold_on(0.5)
         self.assertFalse(self.tv.stream["muted"])  # both are heard while it is measured
         self.assertIn("measure", self.made)
         self.ask("sound", delay=180)  # what the phone worked out
@@ -783,6 +801,17 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         self.assertEqual(self.ask("status")["sound"]["delay"], 180)
         self.assertEqual(self.place(1)["position"] >= 100, True)
         self.assertIsNone(db.row("SELECT 1 FROM state WHERE item_id='measure'"))
+
+
+class SoundFilesTidy(unittest.TestCase):
+    def test_half_made_files_of_a_process_that_is_gone(self):
+        data = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, data, True)
+        os.makedirs(os.path.join(data, "converted"))
+        for name in ("a.sound.m4a.999999999.tmp", "b.sound.m4a.%d.tmp" % os.getpid(), "c.mp4.tmp", "d.sound.m4a"):
+            open(os.path.join(data, "converted", name), "w").close()
+        catfin_cast.sound.tidy(data)
+        self.assertEqual(sorted(os.listdir(os.path.join(data, "converted"))), ["b.sound.m4a.%d.tmp" % os.getpid(), "c.mp4.tmp", "d.sound.m4a"])
 
 
 class SoundFiles(unittest.TestCase):

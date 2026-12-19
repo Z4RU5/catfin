@@ -264,7 +264,7 @@ window.Cast = (() => {
   // How much later the speaker is heard than the TV (seconds; below 0: earlier), or null when the clicks weren't clear
   function apart(x, sr) {
     const low = onset(x, sr, LOW), high = onset(x, sr, HIGH);
-    if (low.clear < 8 || high.clear < 8) return null;
+    if (low.clear < 8 || high.clear < 8) return low.clear < 8 && high.clear >= 8 ? 'tv' : high.clear < 8 && low.clear >= 8 ? 'speaker' : null;
     let d = high.at - low.at - EVERY / 2;
     while (d < -EVERY / 2) d += EVERY;
     while (d >= EVERY / 2) d -= EVERY;
@@ -317,21 +317,19 @@ window.Cast = (() => {
           await new Promise((r) => setTimeout(r, 500));
           await refresh();
         }
-        // the two in step by their own word (the server corrects them), twice in a row; then left alone while it listens
-        let steady = 0;
-        while (steady < 2) {
-          if (!s || s.item !== 'measure' || performance.now() > end + 30e3) throw new Error('The TV and the speaker didn’t get in step.');
-          await new Promise((r) => setTimeout(r, 1000));
-          await refresh();
-          steady = s && s.sound && s.sound.apart !== null && Math.abs(s.sound.apart) <= 40 ? steady + 1 : 0;
-        }
+        await new Promise((r) => setTimeout(r, 3000));  // (the server brings the two into step meanwhile)
+        // left alone while it listens; the server notes how far apart the two say they are, and that is added to what is heard
         await send('listen');
         const { x, sr } = await listen(16);
         await send('listened');
+        if (!s || s.item !== 'measure' || !s.sound) throw new Error('The clicks stopped before the phone was done.');
         const d = apart(x, sr);
+        if (d === 'tv') throw new Error('The phone heard the speaker but not the TV. Turn the TV up a little and try again.');
+        if (d === 'speaker') throw new Error('The phone heard the TV but not ' + Catfin.esc(s.sound.name) + '. Turn it up a little and try again.');
         if (d === null) throw new Error('The clicks weren’t clear enough. Turn both up a little, or hold the phone closer, and try again.');
-        results.push(d);
-        if (round === 1 || Math.abs(d) > 0.015) await send('sound', { delay: Math.round(s.sound.delay + d * 1000) });
+        const off = d * 1000 + (s.sound.heard || 0);  // ms the speaker is heard later than it should be
+        results.push(off / 1000);
+        if (round === 1 || Math.abs(off) > 15) await send('sound', { delay: Math.round(s.sound.delay + off) });
         if (round === 1) await send('measure');  // (from the start again, with the new delay)
       }
       await send('measured');

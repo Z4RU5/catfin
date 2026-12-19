@@ -14,7 +14,7 @@ import sys
 import db
 
 RATE = "128k"
-CLIP = 45  # seconds of the measuring clip
+CLIP = 240  # seconds of the measuring clip (long enough for any wait; it ends when the phone is done)
 EVERY = 3  # seconds between two clicks of one device (the other clicks halfway: up to 1.5 s late or early can be told apart)
 LOW, HIGH = 1000, 3000  # the TV's and the speaker's clicks (Hz)
 
@@ -68,9 +68,9 @@ def make(data, fid, source, gentle=False):
 
 def measuring(data):
     """(the clip for the TV, its sound for the speaker), made once."""
-    video = os.path.join(data, "converted", "measure3.mp4")  # (3: clicks every 3 s; an older clip clicked every second)
-    sound = path_for(data, "measure3")
-    if os.path.isfile(video) and fresh(data, "measure3", video):
+    video = os.path.join(data, "converted", "measure4.mp4")  # (a new name for each new kind of clip)
+    sound = path_for(data, "measure4")
+    if os.path.isfile(video) and fresh(data, "measure4", video):
         return video, sound
     click = "0.25*sin(2*PI*%%d*t)*lt(mod(t-%%s,%d),0.05)" % EVERY
     tmp = video + ".tmp"
@@ -86,10 +86,34 @@ def measuring(data):
 
 
 _failed = set()  # files whose sound couldn't be made: not tried again until the next start
+_tidied = False
+
+
+def tidy(data):
+    """Half-made sound files of a process that is gone (stopped while making one) are thrown away."""
+    folder = os.path.join(data, "converted")
+    for name in os.listdir(folder) if os.path.isdir(folder) else []:
+        parts = name.split(".")
+        if len(parts) > 3 and parts[-1] == "tmp" and parts[-3] == "m4a" and parts[-2].isdigit():
+            try:
+                os.kill(int(parts[-2]), 0)
+                continue  # still at it
+            except PermissionError:
+                continue
+            except OSError:
+                pass
+            try:
+                os.remove(os.path.join(folder, name))
+            except OSError:
+                pass
 
 
 def backfill(data):
     """One sound file that is missing for a video on the server, made gently; False when there is none to make."""
+    global _tidied
+    if not _tidied:
+        _tidied = True
+        tidy(data)
     if not wanted():
         return False
     for f in db.rows("SELECT id, play_path FROM files WHERE role='video' AND status IN ('ok','converted') AND play_path IS NOT NULL ORDER BY rel_path"):
