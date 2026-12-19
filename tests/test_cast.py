@@ -725,6 +725,12 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         catfin_cast.leftovers(catfin_cast.Agent(self.data, "me"))
         self.assertTrue(wait(lambda: self.tv.app is None and self.nest.app is None))
         self.assertIsNotNone(other.app)
+        with self.tv.lock:  # an idle speaker first doesn't stop the look at the TV after it
+            self.tv.app = {"appId": catfin_cast.APP, "sessionId": "old2", "transportId": "old2"}
+            self.tv.media, self.tv.state = {"contentId": "http://10.0.0.2:%d/z/video" % catfin_cast.PORT, "duration": 600}, "PLAYING"
+        db.set_meta("cast_sound", json.dumps({"nest": {"id": "tv"}}))
+        catfin_cast.leftovers(catfin_cast.Agent(self.data, "me"))
+        self.assertTrue(wait(lambda: self.tv.app is None))
 
     def test_measuring_the_delay(self):
         self.together(position=100)

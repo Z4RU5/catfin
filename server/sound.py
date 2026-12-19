@@ -84,17 +84,21 @@ def measuring(data):
     return video, sound
 
 
+_failed = set()  # files whose sound couldn't be made: not tried again until the next start
+
+
 def backfill(data):
     """One sound file that is missing for a video on the server, made gently; False when there is none to make."""
     if not wanted():
         return False
     for f in db.rows("SELECT id, play_path FROM files WHERE role='video' AND status IN ('ok','converted') AND play_path IS NOT NULL ORDER BY rel_path"):
         src = os.path.join(data, *f["play_path"].split("/"))
-        if os.path.isfile(src) and not fresh(data, f["id"], src):
+        if f["id"] not in _failed and os.path.isfile(src) and not fresh(data, f["id"], src):
             try:
                 make(data, f["id"], src, gentle=True)
             except OSError as e:
                 print("sound file for %s: %s" % (f["id"], e), file=sys.stderr, flush=True)
-                continue  # (tried again after the next restart)
+                _failed.add(f["id"])
+                continue
             return True
     return False

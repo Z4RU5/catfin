@@ -1372,7 +1372,8 @@ def leftovers(agent):
                     if ns == castv2.NS_RECEIVER and m.get("type") == "RECEIVER_STATUS" and not app:
                         app = next((a for a in (m.get("status") or {}).get("applications") or [] if a.get("appId") == APP), None)
                         if not app:
-                            return
+                            end = 0  # (nothing of that kind there: the next device)
+                            break
                         channel.send(app["transportId"], castv2.NS_CONNECTION, {"type": "CONNECT", "origin": {}})
                         channel.send(app["transportId"], castv2.NS_MEDIA, {"type": "GET_STATUS", "requestId": 2})
                     elif ns == castv2.NS_MEDIA and m.get("type") == "MEDIA_STATUS" and app:
