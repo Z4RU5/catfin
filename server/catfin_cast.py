@@ -972,13 +972,13 @@ class Agent:
 
     def give_back_files(self, session):
         """Closes the server when the session that ends is still the one using it."""
-        with self.files_lock:
+        with self.files_lock:  # (held to the end: a start meanwhile waits for the port, at most half a second)
             f = self.files
             if not f or f.owner is not session:
                 return
             self.files = None
-        f.shutdown()
-        f.server_close()
+            f.shutdown()
+            f.server_close()
 
     def remembered(self):
         try:
