@@ -351,6 +351,7 @@ window.Cast = (() => {
 
   // ---------- the remote for the menu on the TV: it lies over the page it was opened on (a layer: back puts it away)
   let remoteBox = null, leaveRemote = null;
+  let browsing = false;  // the remote was put away for the app's own pages: after a video it doesn't come back by itself
   let waiting = [], sending = false;
   async function pressKey(key) {  // several quick presses go together, in their order
     waiting.push(key);
@@ -369,6 +370,7 @@ window.Cast = (() => {
   }
   function remote() {
     if (remoteBox || !connected()) return;
+    browsing = false;
     if (!s && !ours()) send('menu', { device: tv.id }).catch((e) => Catfin.toast(Catfin.esc(e instanceof Catfin.NoNetwork ? 'No connection to ' + Catfin.host() + '.' : e.message), 6000));
     const key = (k, icon, label, cls = '') => '<button class="' + cls + '" data-key="' + k + '" aria-label="' + label + '">' + I(icon) + '</button>';
     const box = remoteBox = document.createElement('div');
@@ -379,9 +381,9 @@ window.Cast = (() => {
       '<div class="pad">' + key('up', 'down', 'Up', 'up') + key('left', 'back', 'Left', 'left') + '<button class="ok" data-key="ok">OK</button>' + key('right', 'back', 'Right', 'right') + key('down', 'down', 'Down', 'down') + '</div>' +
       '<div class="keys"><button data-key="back">' + I('back') + '<small>Back</small></button><button data-key="play">' + I('play') + '<small>Play</small></button><button data-key="home">' + I('home') + '<small>Home</small></button></div>' +
       '<div class="vol"><button class="pbtn" data-r="mute" aria-label="Sound on the TV"></button><input type="range" min="0" max="100" aria-label="Volume on the TV"></div>' +
-      '<p class="also">Or pick something in the app: it plays on the TV too.</p>';
+      '<button class="btn also" data-r="app">' + I('phone') + 'Browse on this device</button>';
     document.body.appendChild(box);
-    leaveRemote = Catfin.layer(dropRemote);
+    leaveRemote = Catfin.layer(() => { if (remoteBox) browsing = true; dropRemote(); });
     // an arrow held down goes on by itself
     let held = null;
     const letGo = () => { clearTimeout(held); held = null; };
@@ -390,10 +392,10 @@ window.Cast = (() => {
       if (!b || e.button > 0) return;
       const k = b.dataset.key;
       let more = 40;  // (should the finger's leaving ever get lost)
-      const again = () => { if (document.hidden || !remoteBox || !more--) return letGo(); pressKey(k); held = setTimeout(again, 170); };
+      const again = () => { if (document.hidden || !remoteBox || !more--) return letGo(); pressKey(k); held = setTimeout(again, 130); };
       letGo();
       pressKey(k);
-      if (['up', 'down', 'left', 'right'].includes(k)) held = setTimeout(again, 450);
+      if (['up', 'down', 'left', 'right'].includes(k)) held = setTimeout(again, 380);
     });
     ['pointerup', 'pointercancel', 'pointerleave'].forEach((t) => box.addEventListener(t, letGo));
     box.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -401,7 +403,7 @@ window.Cast = (() => {
       const b = e.target.closest('button');
       if (!b) return;
       if (b.dataset.key) { if (e.detail === 0) pressKey(b.dataset.key); }  // (from a keyboard: there was no pointer)
-      else if (b.dataset.r === 'close') closeRemote();
+      else if (b.dataset.r === 'close' || b.dataset.r === 'app') { browsing = true; closeRemote(); }
       else if (b.dataset.r === 'tv') manage();
       else if (b.dataset.r === 'mute' && ours()) { const on = !menu.muted; menu.muted = on; keep('muted', on, 2000); tell('volume', { muted: on }); paintRemote(); }
     });
@@ -465,7 +467,7 @@ window.Cast = (() => {
     shown = want;
     if (!on) return;
     if (!s) {
-      bar.innerHTML = '<button class="what" data-c="remote">' + I('cast') + '<span class="grow"><b>Connected to ' + Catfin.esc(on.name) + '</b><span>Tap here for the remote</span></span></button>' +
+      bar.innerHTML = '<button class="what" data-c="remote">' + I('cast') + '<span class="grow"><b>Connected to ' + Catfin.esc(on.name) + '</b><span>What you open plays there</span></span></button><button class="btn" data-c="remote">' + I('remote') + 'Remote</button>' +
         '<button class="pbtn" data-c="off" aria-label="Disconnect">' + I('x') + '</button>';
       return;
     }
@@ -484,5 +486,5 @@ window.Cast = (() => {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   window.addEventListener('load', () => { document.getElementById('casttop').addEventListener('click', button); refresh(); });
 
-  return { apart, refresh, send, load, video, choose, leave, setVolume, louder, disconnect, remote, menu: ours, ready: () => !!s || (available && !!connected()), session: () => s, available: () => available, onChange: (fn) => { listener = fn; } };
+  return { apart, refresh, send, load, video, choose, leave, setVolume, louder, disconnect, remote, browsing: () => browsing, menu: ours, ready: () => !!s || (available && !!connected()), session: () => s, available: () => available, onChange: (fn) => { listener = fn; } };
 })();

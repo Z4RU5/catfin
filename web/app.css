@@ -542,7 +542,7 @@ body.casting:not(.playing) .toast { bottom: calc(142px + env(safe-area-inset-bot
 .remote .keys small { font-size: 12.5px; font-weight: 600; color: var(--dim); }
 .remote .vol { width: 100%; max-width: 360px; display: flex; align-items: center; gap: 8px; }
 .remote .vol input { flex: 1; min-width: 0; height: 44px; accent-color: #fff; }
-.remote .also { margin: 0; color: var(--dim); font-size: 13.5px; text-align: center; }
-@media (max-height: 560px) { .remote { flex-flow: row wrap; justify-content: space-evenly; padding-top: 4px; } .remote .head { flex-basis: 100%; max-width: none; } .remote .pad { width: 56vh; height: 56vh; } .remote .keys { width: 260px; } .remote .vol { width: 220px; } .remote .also { display: none; } }
+.castbar .btn { height: 38px; padding: 0 14px; font-size: 14px; flex: none; }
+@media (max-height: 560px) { .remote { flex-flow: row wrap; justify-content: space-evenly; padding-top: 4px; } .remote .head { flex-basis: 100%; max-width: none; } .remote .pad { width: 56vh; height: 56vh; } .remote .keys { width: 260px; } .remote .vol { width: 220px; } }
 .cast-wait { display: flex; align-items: center; gap: 12px; }
 .cast-wait .dot { width: 18px; height: 18px; border-radius: 50%; border: 2px solid #ffffff30; border-top-color: #fff; animation: spin .9s linear infinite; flex: none; }

@@ -64,6 +64,7 @@ def version():
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True  # (else small answers wait 40 ms for company)
     server_version, sys_version = "catfin", ""
 
     def log_message(self, fmt, *args):  # journald gets errors only

@@ -6,16 +6,21 @@ address it is given, so no app of our own has to be registered with Google. The 
 home network, only while a Chromecast is in use, only for that Chromecast, under a long random path. It can look through
 the collection, get something ready and start something; nothing else of Catfin is reachable there.
 
-Everything is below <path>/:  (nothing), tv.js, tv.css, icons.js, icon.png: the page
+Everything is below <path>/:  (nothing), tv.js, tv.css, app.css, icons.js, icon.png: the page
   home, show/<id>, item/<id>     what the app's own pages get (state.py)
-  art/<id>/<kind>.jpg, thumb/<file id>/<second>.jpg     pictures the server already has
-  keys?after=<n>                 waits for the remote's buttons
+  art/<id>/<kind>.jpg, thumb/<file id>/<second>.jpg     pictures the server already has, in the size the TV shows them
+  keys?after=<n>                 a line that stays open: the remote's buttons, each as it is pressed (server-sent events)
+  here?n=<n>&ms=<ms>             the page is still there; that button was on the screen so long after it had arrived
   POST play {item, start, place}, POST ready {item}
 """
 import json
 import os
 import re
 import secrets
+import shutil
+import socket
+import subprocess
+import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -26,12 +31,35 @@ import stream
 
 WEB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
 PAGE = {"": ("tv.html", "text/html; charset=utf-8"), "tv.js": ("tv.js", "text/javascript; charset=utf-8"),
-        "tv.css": ("tv.css", "text/css; charset=utf-8"), "icons.js": ("icons.js", "text/javascript; charset=utf-8"),
+        "tv.css": ("tv.css", "text/css; charset=utf-8"), "app.css": ("app.css", "text/css; charset=utf-8"),
+        "icons.js": ("icons.js", "text/javascript; charset=utf-8"),
         "icon.png": ("icons/icon-192.png", "image/png")}
 KEYS = ("up", "down", "left", "right", "ok", "back", "home", "play")
-WAIT = 20          # seconds a question for the next button stays open
-KEEP = 64          # buttons remembered for a page that is slow to ask
+WAIT = 15          # seconds without a button before a sign of life goes over the line
+KEEP = 64          # buttons remembered for a page whose line broke
+WIDTH = {"poster": 270, "still": 480, "backdrop": 1280}  # a Chromecast takes long to unpack a picture, and to shrink it
+_shrinking = threading.BoundedSemaphore(2)
 HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
+
+
+def small(path, kind):
+    """The picture as wide as the TV shows it, made once and kept beside the original; the original when that fails."""
+    out = os.path.join(os.path.dirname(path), "tv-%s.jpg" % kind)
+    with _shrinking:
+        try:
+            if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(path):
+                return out
+            tmp = "%s.%d.tmp.jpg" % (out, threading.get_ident())
+            r = subprocess.run([shutil.which("ffmpeg") or "ffmpeg", "-hide_banner", "-v", "error", "-y", "-threads", "1", "-i", path, "-frames:v", "1",
+                                "-vf", "scale='min(%d,iw)':-2" % WIDTH[kind], "-q:v", "4", tmp], stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+            if r.returncode == 0:
+                os.replace(tmp, out)
+                return out
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return path
 
 
 class Menu:
@@ -41,7 +69,7 @@ class Menu:
         self.data, self.user, self.play = data, user, play  # play(item, from the start): raises with words when it can't
         self.at = "/" + secrets.token_urlsafe(24)
         self.more = threading.Condition()
-        self.keys, self.n = [], 0      # (number, button)
+        self.keys, self.n = [], 0      # (number, button, when)
         self.over, self.round = False, 0  # round: how often the page was opened
         self.seen = 0.0                # when the page last asked for something (monotonic), 0: not since it was opened
         self.place, self.notice = None, None  # where it was when a video started; why that video ended
@@ -51,7 +79,7 @@ class Menu:
         with self.more:
             for k in keys:
                 self.n += 1
-                self.keys.append((self.n, k))
+                self.keys.append((self.n, k, time.monotonic()))
             del self.keys[:-KEEP]
             self.more.notify_all()
 
@@ -68,32 +96,58 @@ class Menu:
             self.over = True
             self.more.notify_all()
 
-    def wait(self, after):
+    def wait(self, after, mine):
+        """The buttons after that one, as soon as there are any: (number of the last, buttons), or None when the page whose
+        round this is isn't wanted any more."""
         with self.more:
-            if after > self.n:  # (a number from another evening)
-                after = self.n
-            if self.over:
-                time.sleep(1)  # (the page asks again at once; its server is about to close)
-            mine = self.round
             self.more.wait_for(lambda: self.over or self.n > after or self.round != mine, WAIT)
-            if self.round == mine and self.seen:  # (else: the page before this one, still asking)
+            if self.over or self.round != mine:
+                return None
+            return self.n, [k for n, k, _ in self.keys if n > after]
+
+    def line(self, h, after):
+        """The remote's buttons, for as long as the page is there."""
+        with self.more:
+            mine, after = self.round, min(after, self.n)  # (a number from another evening)
+            if self.over:
+                time.sleep(1)  # (the page comes back at once; its server is about to close)
+        h.close_connection = True
+        h.send_response(200)
+        for k, v in {**HEADERS, "Content-Type": "text/event-stream", "Connection": "close"}.items():
+            h.send_header(k, v)
+        h.end_headers()
+        h.wfile.write(b"retry: 300\n\n")
+        while True:
+            got = self.wait(after, mine)
+            if not got:
+                return
+            after, keys = got
+            h.wfile.write(("id: %d\ndata: %s\n\n" % (after, " ".join(keys)) if keys else ":\n\n").encode())
+
+    def here(self, q):
+        with self.more:
+            if self.seen:  # (else: the page before this one)
                 self.seen = time.monotonic()
-            return {"n": self.n, "keys": [k for n, k in self.keys if n > after]}
+            t = next((t for n, _, t in self.keys if str(n) == q.get("n")), None)
+        if t and (q.get("ms") or "").isdigit():
+            print("the TV's menu: a button was on the screen after %d ms, %s of them the TV's own work" % ((time.monotonic() - t) * 1000, q["ms"]), file=sys.stderr, flush=True)
 
     # --- the page
     def answer(self, h, head=False):
         """A GET from the Chromecast, below self.at."""
+        h.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # (else small answers wait 40 ms for company)
         url = urlsplit(h.path)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
         rest = url.path[len(self.at) + 1:]
         if rest in PAGE:
             name, kind = PAGE[rest]
             return self.file(h, os.path.join(WEB, *name.split("/")), kind, head)
         if rest == "keys":
-            try:
-                after = int(parse_qs(url.query).get("after", ["0"])[0])
-            except ValueError:
-                after = 0
-            return self.json(h, self.wait(after))
+            last = h.headers.get("Last-Event-ID") or q.get("after") or "0"
+            return self.line(h, int(last) if last.isdigit() else 0)
+        if rest == "here":
+            self.here(q)
+            return self.json(h, {})
         if rest == "home":
             home = state.home(self.user)
             with self.more:
@@ -106,7 +160,8 @@ class Menu:
             return self.json(h, view or {"error": "It isn’t in the collection any more."}, 200 if view else 404)
         m = re.fullmatch(r"art/([0-9a-f]{16})/(poster|backdrop|still)\.jpg", rest)
         if m:
-            return self.file(h, os.path.join(self.data, "meta", m.group(1), m.group(2) + ".jpg"), "image/jpeg", head, "private, max-age=86400")
+            path = os.path.join(self.data, "meta", m.group(1), m.group(2) + ".jpg")
+            return self.file(h, small(path, m.group(2)) if os.path.isfile(path) else path, "image/jpeg", head, "private, max-age=86400")
         m = re.fullmatch(r"thumb/([0-9a-f]{16})/(\d{1,6})\.jpg", rest)
         if m:  # (only the ones the app has had made: this process runs no ffmpeg)
             return self.file(h, os.path.join(self.data, "thumbs", "%s-%d.jpg" % (m.group(1), int(m.group(2)) // 10 * 10)), "image/jpeg", head, "private, max-age=86400")

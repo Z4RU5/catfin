@@ -3,6 +3,7 @@ import http.client
 import json
 import os
 import shutil
+import subprocess
 import socket
 import ssl
 import struct
@@ -345,7 +346,7 @@ class Menu(Setting, unittest.TestCase):
 
     def test_what_the_page_can_ask_for(self):
         self.open()
-        for path, has in (("", b"tv.js"), ("tv.js", b"keys?after"), ("tv.css", b"{"), ("icons.js", b"icon"), ("icon.png", b"PNG")):
+        for path, has in (("", b"tv.js"), ("tv.js", b"keys?after"), ("tv.css", b"{"), ("app.css", b".hero"), ("icons.js", b"icon"), ("icon.png", b"PNG")):
             code, body = self.get(path)
             self.assertEqual((code, has in body), (200, True), path)
         home = json.loads(self.get("home")[1])
@@ -367,6 +368,49 @@ class Menu(Setting, unittest.TestCase):
         self.agent.session.join(8)
         with self.assertRaises(OSError):
             urllib.request.urlopen(page, timeout=2)
+
+    def test_a_button_goes_over_the_open_line_at_once(self):
+        self.open()
+        m = self.agent.session.menu
+        with urllib.request.urlopen(self.tv.page + "keys?after=0", timeout=5) as r:
+            self.assertEqual(r.headers["Content-Type"], "text/event-stream")
+            self.assertIn(b"retry", r.readline())
+            for _ in range(10):
+                t = time.monotonic()
+                self.ask("key", key="down")
+                while not r.readline().startswith(b"data: down"):
+                    pass
+                self.assertLess(time.monotonic() - t, 0.5)
+        # a line that broke: the page says which button it heard last, and gets the rest
+        q = urllib.request.Request(self.tv.page + "keys?after=0", headers={"Last-Event-ID": "8"})
+        with urllib.request.urlopen(q, timeout=5) as r:
+            self.assertIn(b"id: 10\ndata: down down\n", b"".join(r.readline() for _ in range(4)))
+        m.seen = was = m.seen - 50
+        self.assertEqual(self.get("here")[0], 200)
+        self.assertGreater(m.seen, was + 40)
+        with mock.patch("sys.stderr") as err:
+            self.get("here?n=10&ms=31")
+            self.get("here?n=10&ms=x")
+        self.assertEqual(sum("31 of them" in str(c) for c in err.write.mock_calls), 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_pictures_come_in_the_size_the_tv_shows(self):
+        self.open()
+        at, path = os.path.join(self.agent.data, "meta", "a" * 16), "art/" + "a" * 16 + "/poster.jpg"
+        os.makedirs(at, exist_ok=True)
+        big, made = os.path.join(at, "poster.jpg"), os.path.join(at, "tv-poster.jpg")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=600x900", "-frames:v", "1", big], check=True)
+        code, body = self.get(path)
+        self.assertEqual(code, 200)
+        self.assertLess(len(body), os.path.getsize(big))
+        with open(made, "wb") as f:
+            f.write(b"kept")
+        self.assertEqual(self.get(path)[1], b"kept")  # made once
+        with open(big, "wb") as f:
+            f.write(b"not a picture")
+        os.utime(big, (time.time() + 9, time.time() + 9))
+        self.assertEqual(self.get(path)[1], b"not a picture")  # it can't be made smaller: as it is
+        self.assertEqual(sorted(os.listdir(at)), ["poster.jpg", "tv-poster.jpg"])
 
     def test_picked_on_the_tv_then_back_to_where_it_was(self):
         self.open()

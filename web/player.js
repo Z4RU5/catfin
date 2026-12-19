@@ -815,7 +815,7 @@ window.Player = (() => {
     const here = location.hash;
     await back();
     for (let i = 0; i < 40 && location.hash === here; i++) await new Promise((ok) => setTimeout(ok, 50));  // (a step back takes a moment)
-    window.Cast.remote();
+    if (!window.Cast.browsing()) window.Cast.remote();  // (picked on the app's own pages: those stay)
   }
   async function castButton() {
     if (!casting) {

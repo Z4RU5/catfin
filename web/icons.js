@@ -35,6 +35,7 @@ window.icon = (() => {
     // 10 s back and forward: a circle with the arrowhead at the top and the 10 inside
     replay10: ['', '<path d="M12 5a8 8 0 1 1-6.93 4M14 3l-2 2 2 2"/>' + TEN],
     forward10: ['', '<path d="M12 5a8 8 0 1 0 6.93 4M10 3l2 2-2 2"/>' + TEN],
+    remote: ['', '<rect x="7.5" y="2.5" width="9" height="19" rx="2.6"/><circle cx="12" cy="8" r="2"/><path d="M10.5 14h.01M13.5 14h.01M10.5 17.2h.01M13.5 17.2h.01"/>'],
     cast: ['', '<path d="M3.5 8V6.5A1.5 1.5 0 0 1 5 5h14a1.5 1.5 0 0 1 1.5 1.5v11A1.5 1.5 0 0 1 19 19h-5"/><path d="M3.5 11.5A7.5 7.5 0 0 1 11 19M3.5 15.2A3.8 3.8 0 0 1 7.3 19M3.5 19h.01"/>'],
     book: ['', '<path d="M12 6.5C10 5 7.2 4.5 4 4.8v13.4c3.2-.3 6 .2 8 1.7 2-1.5 4.8-2 8-1.7V4.8C16.8 4.5 14 5 12 6.5z"/><path d="M12 6.5v13.4"/>'],
     moon: ['', '<path d="M19.5 14.2A8 8 0 0 1 9.8 4.5a8 8 0 1 0 9.7 9.7z"/>'],

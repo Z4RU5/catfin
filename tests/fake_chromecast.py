@@ -68,11 +68,15 @@ class FakeChromecast:
             n = 0
             while here():
                 with urllib.request.urlopen("%skeys?after=%d" % (url, n), timeout=30) as r:
-                    d = json.load(r)
-                if here():
-                    n = d["n"]
-                    self.pressed += d["keys"]
-                    self.log("BUTTONS", " ".join(d["keys"]))
+                    for line in r:  # (server-sent events)
+                        if not here():
+                            break
+                        what, _, rest = line.decode().strip().partition(": ")
+                        if what == "id":
+                            n = int(rest)
+                        elif what == "data":
+                            self.pressed += rest.split()
+                            self.log("BUTTONS", rest)
         except (OSError, ValueError):
             pass
 
