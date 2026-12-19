@@ -3,7 +3,7 @@
 - make(): converted/<file id>.sound.m4a, AAC stereo, its second 0 the video's second 0. Made during "Get ready" by the
   converter once a speaker is paired with a TV (wanted()), so a cast never waits for it; else by the cast agent itself.
 - measuring(): a short clip for measuring how much later the speaker is heard than the TV: the TV's sound clicks at
-  1 kHz on every whole second, the speaker's at 3 kHz on every half second. The phone listens to both at once.
+  1 kHz every 3 s, the speaker's at 3 kHz halfway between. The phone listens to both at once.
 """
 import json
 import os
@@ -14,7 +14,8 @@ import sys
 import db
 
 RATE = "128k"
-CLIP = 30  # seconds of the measuring clip
+CLIP = 45  # seconds of the measuring clip
+EVERY = 3  # seconds between two clicks of one device (the other clicks halfway: up to 1.5 s late or early can be told apart)
 LOW, HIGH = 1000, 3000  # the TV's and the speaker's clicks (Hz)
 
 
@@ -67,18 +68,18 @@ def make(data, fid, source, gentle=False):
 
 def measuring(data):
     """(the clip for the TV, its sound for the speaker), made once."""
-    video = os.path.join(data, "converted", "measure.mp4")
-    sound = path_for(data, "measure")
-    if os.path.isfile(video) and fresh(data, "measure", video):
+    video = os.path.join(data, "converted", "measure3.mp4")  # (3: clicks every 3 s; an older clip clicked every second)
+    sound = path_for(data, "measure3")
+    if os.path.isfile(video) and fresh(data, "measure3", video):
         return video, sound
-    click = "0.25*sin(2*PI*%d*t)*lt(mod(t-%s,1),0.04)"
+    click = "0.25*sin(2*PI*%%d*t)*lt(mod(t-%%s,%d),0.05)" % EVERY
     tmp = video + ".tmp"
     _ffmpeg(["-f", "lavfi", "-i", "color=c=black:s=640x360:r=25:d=%d" % CLIP,
              "-f", "lavfi", "-i", "aevalsrc='%s':s=48000:d=%d" % (click % (LOW, "0"), CLIP),
-             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", RATE, "-shortest", "-movflags", "+faststart", "-f", "mp4", tmp], False)
+             "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", RATE, "-shortest", "-movflags", "+faststart", "-f", "mp4", tmp], False)
     os.replace(tmp, video)
     tmp = sound + ".tmp"
-    _ffmpeg(["-f", "lavfi", "-i", "aevalsrc='%s':s=48000:d=%d" % (click % (HIGH, "0.5"), CLIP), "-ac", "2",
+    _ffmpeg(["-f", "lavfi", "-i", "aevalsrc='%s':s=48000:d=%d" % (click % (HIGH, EVERY / 2), CLIP), "-ac", "2",
              "-c:a", "aac", "-b:a", RATE, "-movflags", "+faststart", "-f", "mp4", tmp], False)
     os.replace(tmp, sound)
     return video, sound

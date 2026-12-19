@@ -592,7 +592,7 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
     def together(self, n=1, **q):
         self.ask("load", item=self.iid(n), device="tv", **q)
         self.ask("sound", device="nest")  # (straight after: still the start of the video)
-        self.assertTrue(wait(lambda: self.ask("status")["state"] == "playing" and self.nest.state == "PLAYING"), self.agent.handle({"do": "status"}))
+        self.assertTrue(wait(lambda: self.ask("status")["state"] == "playing" and self.nest.state == "PLAYING", 10), self.agent.handle({"do": "status"}))
 
     def test_both_start_at_the_same_second_and_the_tv_is_quiet(self):
         db.run("INSERT INTO state (user, item_id, position, duration, updated_at) VALUES ('me', ?, 200, 600, 1)", (self.iid(1),))
@@ -732,9 +732,39 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         catfin_cast.leftovers(catfin_cast.Agent(self.data, "me"))
         self.assertTrue(wait(lambda: self.tv.app is None))
 
+    def test_a_lost_play_at_the_start_is_sent_again(self):
+        self.tv.lose_play = 1
+        self.together(position=0)
+        self.assertTrue(wait(lambda: self.tv.state == "PLAYING", 8))
+        self.assertGreaterEqual(self.tv.heard.count("PLAY"), 2)
+        self.assertTrue(self.close_and_stays(0.15))
+
+    def test_paused_by_hand_stays_paused(self):
+        self.together(position=0)
+        self.ask("pause")
+        time.sleep(3)
+        self.assertEqual((self.tv.state, self.nest.state), ("PAUSED", "PAUSED"))
+
+    def test_left_alone_while_the_phone_listens(self):
+        self.together(position=0)
+        video = os.path.join(self.data, "converted", "measure3.mp4")
+        with open(video, "wb") as f:
+            f.write(b"m" * 4000)
+        with mock.patch.object(catfin_cast.sound, "measuring", lambda data: (video, None)):
+            self.ask("measure")
+        self.assertTrue(wait(lambda: self.ask("status")["item"] == "measure" and self.nest.state == "PLAYING"))
+        self.ask("listen")
+        heard = len(self.nest.heard)
+        with self.nest.lock:
+            self.nest._at(self.nest.position() + 0.5, "PLAYING")  # (would be corrected at once otherwise)
+        time.sleep(2)
+        self.assertEqual(self.nest.heard[heard:], [])
+        self.ask("listened")
+        self.assertTrue(wait(lambda: len(self.nest.heard) > heard, 5))
+
     def test_measuring_the_delay(self):
         self.together(position=100)
-        video = os.path.join(self.data, "converted", "measure.mp4")
+        video = os.path.join(self.data, "converted", "measure3.mp4")
         with open(video, "wb") as f:
             f.write(b"m" * 4000)
         with mock.patch.object(catfin_cast.sound, "measuring", lambda data: (video, None)):

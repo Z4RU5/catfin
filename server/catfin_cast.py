@@ -273,6 +273,7 @@ class Session(threading.Thread):
         self.files = None
         self.speaker, self.delay, self.hold, self.quiet, self.note, self.kick = None, 0.0, False, False, None, False
         self.measuring, self.back = False, None
+        self.still, self.go_t, self.paused_by_hand = False, 0.0, False  # still: the phone is listening (no corrections)
         self.moved = 0
         if iid:
             self.load(iid, position)  # refuses before anything starts
@@ -431,9 +432,11 @@ class Session(threading.Thread):
 
     # --- the app's buttons
     def play(self):
+        self.paused_by_hand = False
         self._media("PLAY")
 
     def pause(self):
+        self.paused_by_hand = True
         self._media("PAUSE")
 
     def seek(self, to):
@@ -510,7 +513,7 @@ class Session(threading.Thread):
             if self.v and self.v["item"] != MEASURE:
                 self.back = (self.v["item"], self.position())
             self.measuring = True
-            self._show({"item": MEASURE, "file": "measure", "title": "Measuring the sound", "label": "Clicks from the TV and the speaker",
+            self._show({"item": MEASURE, "file": "measure3", "title": "Measuring the sound", "label": "Clicks from the TV and the speaker",
                         "path": video, "mime": "video/mp4", "stamp": stamp(video), "duration": sound.CLIP, "subs": [], "sub": None,
                         "poster": None, "art": None, "next": None, "position": 0, "watched": False}, 0)
             self._quieten(False)
@@ -518,11 +521,16 @@ class Session(threading.Thread):
     def measured(self):
         """Back to what played before the measuring, where it was."""
         with self.lock:
-            self.measuring, back, self.back = False, self.back, None
+            self.measuring, self.still, back, self.back = False, False, self.back, None
             if back:
                 self.load(back[0], back[1])
             elif self.v and self.v["item"] == MEASURE:
                 self.video_over()
+
+    def listen(self, on):
+        """The phone listens now (on) or is done: meanwhile the speaker is left as it is, as a correction would be heard."""
+        with self.lock:
+            self.still = bool(on) and self.measuring
 
     def _quieten(self, on):
         """The TV's own sound off while the speaker has it (the video's volume, not the TV's: that stays as it was)."""
@@ -552,11 +560,17 @@ class Session(threading.Thread):
                     k.seek(self.target())
                 self._media("PLAY")
                 self.phase, self.pos_t = "playing", now  # (as good as sure; its own word follows)
+                self.go_t, self.paused_by_hand = now, False
                 k.play()
                 k.settle_until = now + SETTLE
+                print("picture and sound off together at %.1f s (delay %d ms)" % (self.pos, self.delay * 1000), flush=True)
             elif now - self.hold_since > SOUND_WITHIN:
                 k.end("%s took too long, so the sound stays on the TV." % k.device["name"])
             return
+        if self.go_t and now - self.go_t < GO_WITHIN and self.phase == "paused" and not self.paused_by_hand and now - self.go_t > 2:
+            self.go_t = now - 0.5 if now - self.go_t < GO_WITHIN - 2 else 0  # the PLAY was lost: once more, every 2 s for a while
+            print("the TV stayed paused after the start: play again", flush=True)
+            self._media("PLAY")
         self._quieten(k.ready())  # (a new video starts with the TV's sound until the speaker has it too)
         k.follow(now)
 
@@ -820,6 +834,7 @@ NUDGE = 0.05         # the speaker plays 5 % faster or slower to catch up; its p
 NUDGE_UP_TO = 1.0    # seconds apart that are caught up that way; more is a jump
 JUMP_NOW = 2.0       # seconds apart that are jumped at once (a seek, a stall)
 SETTLE = 2.5         # seconds after a correction before the next look counts
+GO_WITHIN = 10       # seconds after a start together in which a TV that stays paused is told to play again
 MOVES = ("PLAY", "PAUSE", "SEEK", "SET_PLAYBACK_RATE", "LOAD")
 
 
@@ -975,8 +990,8 @@ class Speaker(threading.Thread):
             self.seek(s.target(), then_play=True)
             self.phase = "buffering"
             return
-        if now < self.settle_until or self.nudge_until:
-            return
+        if now < self.settle_until or self.nudge_until or s.still:
+            return  # (s.still: the phone is listening to the measuring clicks)
         apart = self.position(now) - s.target()  # more than 0: the sound is ahead
         if self.jumped:  # how far that jump fell short: the next one goes that much further
             self.lag = max(0.0, min(3.0, self.lag - apart))
@@ -1266,6 +1281,7 @@ class Agent:
         tv = s.device["id"]
         if "delay" in q and q["delay"] is not None:
             seconds = float(q["delay"]) / 1000
+            print("the speaker's delay: %d ms (was %d)" % (seconds * 1000, s.delay * 1000), flush=True)
             s.set_delay(seconds)
             spk = s.speaker
             if spk:
@@ -1313,7 +1329,8 @@ class Agent:
                         raise Refused("Nothing is playing on a Chromecast.")
                     s.unattended, s.touched = 0, time.monotonic()
                     {"play": s.play, "pause": s.pause, "next": s.next, "stop": s.video_over, "seek": lambda: s.seek(q.get("position")),
-                     "volume": lambda: s.set_volume(q.get("level"), q.get("muted")), "subs": lambda: s.set_subs(q.get("lang")), "sound": lambda: self.sound(s, q), "measure": s.measure, "measured": s.measured}[do]()
+                     "volume": lambda: s.set_volume(q.get("level"), q.get("muted")), "subs": lambda: s.set_subs(q.get("lang")), "sound": lambda: self.sound(s, q), "measure": s.measure, "measured": s.measured,
+                     "listen": lambda: s.listen(True), "listened": lambda: s.listen(False)}[do]()
             return self.status()
         except Refused as e:
             return {**self.status(), "error": str(e)}

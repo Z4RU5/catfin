@@ -231,23 +231,23 @@ window.Cast = (() => {
   }
 
   // ---------- measuring how much later the speaker is heard
-  // The server plays a clip: the TV clicks low (1 kHz) on every whole second, the speaker high (3 kHz) on every half
-  // second, each through its own player, kept together as a film's sound is. This phone listens to both at once, where
-  // its owner sits; how far the high clicks are from half a second after the low ones is what the speaker is late (or
-  // early). Twice: the second time only checks the first.
-  const LOW = 1000, HIGH = 3000;
+  // The server plays a clip: the TV clicks low (1 kHz) every 3 s, the speaker high (3 kHz) halfway between, each
+  // through its own player, kept together as a film's sound is. This phone listens to both at once, where its owner
+  // sits; how far the high clicks are from 1.5 s after the low ones is what the speaker is late (or early), up to 1.5 s
+  // either way. Twice: the second time only checks the first.
+  const LOW = 1000, HIGH = 3000, EVERY = 3;
   function goertzel(x, from, n, f, sr) {
     const w = 2 * Math.PI * f / sr, c = 2 * Math.cos(w);
     let a = 0, b = 0;
     for (let i = from; i < from + n; i++) { const t = x[i] + c * a - b; b = a; a = t; }
     return a * a + b * b - c * a * b;
   }
-  // When a click starts, in seconds after a whole second of the recording, and how clearly it stands out
+  // When a click starts, in seconds after the last multiple of EVERY in the recording, and how clearly it stands out
   function onset(x, sr, f) {
-    const n = Math.round(sr * 0.01), hop = Math.round(sr * 0.001), bins = 1000;  // 10 ms windows, every 1 ms
+    const n = Math.round(sr * 0.01), hop = Math.round(sr * 0.001), bins = EVERY * 1000;  // 10 ms windows, every 1 ms
     const fold = new Float64Array(bins), count = new Float64Array(bins);
     for (let i = 0; i + n <= x.length; i += hop) {
-      const k = Math.floor(((i + n / 2) / sr % 1) * bins);
+      const k = Math.floor(((i + n / 2) / sr % EVERY) / EVERY * bins);
       fold[k] += goertzel(x, i, n, f, sr);
       count[k] += 1;
     }
@@ -259,15 +259,15 @@ window.Cast = (() => {
     let k = top;  // back from the loudest moment to where it rose through half: the start
     for (let i = 0; i < bins / 2 && fold[(k - 1 + bins) % bins] > half; i++) k = (k - 1 + bins) % bins;
     const prev = fold[(k - 1 + bins) % bins], at = k - (fold[k] - half) / Math.max(fold[k] - prev, 1e-12);
-    return { at: (at + bins) % bins / bins, clear: fold[top] / Math.max(floor, 1e-12) };
+    return { at: (at + bins) % bins / bins * EVERY, clear: fold[top] / Math.max(floor, 1e-12) };
   }
   // How much later the speaker is heard than the TV (seconds; below 0: earlier), or null when the clicks weren't clear
   function apart(x, sr) {
     const low = onset(x, sr, LOW), high = onset(x, sr, HIGH);
     if (low.clear < 8 || high.clear < 8) return null;
-    let d = high.at - low.at - 0.5;
-    while (d < -0.5) d += 1;
-    while (d >= 0.5) d -= 1;
+    let d = high.at - low.at - EVERY / 2;
+    while (d < -EVERY / 2) d += EVERY;
+    while (d >= EVERY / 2) d -= EVERY;
     return d;
   }
   async function listen(seconds) {
@@ -317,8 +317,17 @@ window.Cast = (() => {
           await new Promise((r) => setTimeout(r, 500));
           await refresh();
         }
-        await new Promise((r) => setTimeout(r, 1500));  // (the two settle into step)
-        const { x, sr } = await listen(10);
+        // the two in step by their own word (the server corrects them), twice in a row; then left alone while it listens
+        let steady = 0;
+        while (steady < 2) {
+          if (!s || s.item !== 'measure' || performance.now() > end + 30e3) throw new Error('The TV and the speaker didn’t get in step.');
+          await new Promise((r) => setTimeout(r, 1000));
+          await refresh();
+          steady = s && s.sound && s.sound.apart !== null && Math.abs(s.sound.apart) <= 40 ? steady + 1 : 0;
+        }
+        await send('listen');
+        const { x, sr } = await listen(16);
+        await send('listened');
         const d = apart(x, sr);
         if (d === null) throw new Error('The clicks weren’t clear enough. Turn both up a little, or hold the phone closer, and try again.');
         results.push(d);

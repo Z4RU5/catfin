@@ -37,6 +37,7 @@ class FakeChromecast:
         self.page, self.pages, self.pressed = None, 0, []  # the page it shows, how many it was sent to, the buttons that page heard
         self.shows_pages = True               # False: DashCast starts, but the page never comes
         self.launch_takes = 0                 # seconds until an app that was asked for is there
+        self.lose_play = 0                    # so many PLAYs are answered but not done
         self.deaf = 0                         # so many STOPs are lost, as a real one does when the sender hangs up
         threading.Thread(target=self._accept, daemon=True).start()
         threading.Thread(target=self._clock, daemon=True).start()
@@ -204,7 +205,9 @@ class FakeChromecast:
             return self._tell_media(c, rid, True)
         if not self.media or m.get("mediaSessionId") != self.media_id:
             return self._send(c, dest, src, ns, {"type": "INVALID_REQUEST", "requestId": rid})
-        if kind == "PLAY":
+        if kind == "PLAY" and self.lose_play:
+            self.lose_play -= 1  # (as a real one did once: the press was answered, but it stayed paused)
+        elif kind == "PLAY":
             self._at(self.position(), "PLAYING")
         elif kind == "PAUSE":
             self._at(self.position(), "PAUSED")
