@@ -274,6 +274,20 @@ class Casting(Setting, unittest.TestCase):
         self.assertNotIn("STOP", self.tv.heard)  # what runs there now isn't ours to stop
         self.assertGreaterEqual(self.place(1)["position"], 50)
 
+    def test_another_tv_takes_over_at_once(self):
+        """The last session may still be winding down (making sure its TV stopped): the new one must not find the port taken."""
+        other = FakeChromecast()
+        self.addCleanup(other.server.close)
+        db.set_meta("cast_devices", json.dumps(json.loads(db.get_meta("cast_devices")) + [{"id": "tv2", "name": "Bedroom", "model": "Chromecast", "host": "127.0.0.1", "port": other.port}]))
+        self.start()
+        real = catfin_cast.see_off
+        with mock.patch.object(catfin_cast, "see_off", lambda *a: (time.sleep(3), real(*a))):
+            self.ask("load", item=self.iid(2), device="tv2", position=0)
+            self.assertTrue(wait(lambda: self.ask("status")["state"] == "playing" and other.state == "PLAYING"), self.agent.handle({"do": "status"}))
+            self.assertTrue(wait(lambda: self.tv.app is None, 10))
+        self.assertEqual(other.fetched[other.media["contentId"]][0], 206)  # still served after the old session ended
+        self.assertIs(self.agent.files.owner, self.agent.session)
+
     def test_refusals(self):
         self.assertIn("hevc", self.agent.handle({"do": "load", "item": self.iid(3), "device": "tv"})["error"])
         self.assertIn("no such", self.agent.handle({"do": "load", "item": "f" * 16, "device": "tv"})["error"])

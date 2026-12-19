@@ -152,6 +152,7 @@ class FileServer(ThreadingHTTPServer):
 
     def __init__(self, port, host):
         self.shown = {"host": host, "files": {}}
+        self.owner = None  # the Session it serves
         self.sounds = {}  # the speaker's address: its sound file, when the sound plays on a speaker of its own
         self.connections = set()
         super().__init__(("0.0.0.0", port), Files)
@@ -168,6 +169,9 @@ class FileServer(ThreadingHTTPServer):
         """Hangs up on everyone too: a Chromecast keeps a connection for later, and would ask this server, which is over,
         for the next evening's video."""
         super().server_close()
+        self.hang_up()
+
+    def hang_up(self):
         for c in list(self.connections):
             try:
                 c.shutdown(socket.SHUT_RDWR)
@@ -212,9 +216,8 @@ class Session(threading.Thread):
         self.speaker, self.delay, self.hold, self.quiet, self.note, self.kick = None, 0.0, False, False, None, False
         self.moved = 0
         self.load(iid, position)  # refuses before anything starts
-        self.files = FileServer(agent.port, device["host"])
+        self.files = agent.take_files(self, device["host"])
         self.at = self.files.show(self.v)
-        threading.Thread(target=self.files.serve_forever, daemon=True, name="cast-files").start()
 
     # --- what is playing
     def load(self, iid, position=None, paused=False):
@@ -452,8 +455,7 @@ class Session(threading.Thread):
             self.end("Casting stopped: %s" % e)
         finally:
             self._see_off()
-            self.files.shutdown()
-            self.files.server_close()
+            self.agent.give_back_files(self)
             db.close()
 
     def _see_off(self):
@@ -953,6 +955,30 @@ class Agent:
     def __init__(self, data, user, port=PORT):
         self.data, self.user, self.port = data, user, port
         self.session, self.lock = None, threading.Lock()
+        self.files, self.files_lock = None, threading.Lock()
+
+    def take_files(self, session, host):
+        """The address the Chromecast reads from, for this session from now on. A session that is still winding down
+        hands its server over rather than holding the port (a new start from another phone must never find it in use)."""
+        with self.files_lock:
+            f = self.files
+            if f is None:
+                f = self.files = FileServer(self.port, host)
+                threading.Thread(target=f.serve_forever, daemon=True, name="cast-files").start()
+            else:
+                f.hang_up()  # (what the last device kept open is not for this one)
+            f.owner, f.shown, f.sounds = session, {"host": host, "files": {}}, {}
+            return f
+
+    def give_back_files(self, session):
+        """Closes the server when the session that ends is still the one using it."""
+        with self.files_lock:
+            f = self.files
+            if not f or f.owner is not session:
+                return
+            self.files = None
+        f.shutdown()
+        f.server_close()
 
     def remembered(self):
         try:
@@ -984,9 +1010,7 @@ class Agent:
         if not device:
             raise Refused("That Chromecast isn’t there any more.")
         if s and not s.over:
-            s.end()
-        if s:
-            s.join(10)  # its port is free again
+            s.end()  # (another device, or another phone: the last one stops, the new one takes over)
         self.session = Session(self, device, iid, position)
         self.session.start()
         sound = self.sound_for(device["id"])
