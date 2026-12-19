@@ -398,7 +398,7 @@ class Menu(Setting, unittest.TestCase):
         self.open()
         at, path = os.path.join(self.agent.data, "meta", "a" * 16), "art/" + "a" * 16 + "/poster.jpg"
         os.makedirs(at, exist_ok=True)
-        big, made = os.path.join(at, "poster.jpg"), os.path.join(at, "tv-poster.jpg")
+        big, made = os.path.join(at, "poster.jpg"), os.path.join(at, "tv-poster-270.jpg")
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=600x900", "-frames:v", "1", big], check=True)
         code, body = self.get(path)
         self.assertEqual(code, 200)
@@ -410,7 +410,7 @@ class Menu(Setting, unittest.TestCase):
             f.write(b"not a picture")
         os.utime(big, (time.time() + 9, time.time() + 9))
         self.assertEqual(self.get(path)[1], b"not a picture")  # it can't be made smaller: as it is
-        self.assertEqual(sorted(os.listdir(at)), ["poster.jpg", "tv-poster.jpg"])
+        self.assertEqual(sorted(os.listdir(at)), ["poster.jpg", "tv-poster-270.jpg"])
 
     def test_picked_on_the_tv_then_back_to_where_it_was(self):
         self.open()

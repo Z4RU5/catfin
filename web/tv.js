@@ -4,7 +4,8 @@
 // Google's own player, which takes this page's place; afterwards it is opened anew and goes back to where it was.
 // (A keyboard works too: arrows, Enter, Escape, H, space.) A Chromecast's browser may be years old: plain JavaScript.
 // It is also very slow. So: where everything is gets measured once, when a page is drawn; a button then only moves things
-// by `transform`; words and pictures at the top follow once the ring stands still; pictures come in the size they're shown.
+// by `transform`, in one step (an animation stutters there); words and pictures at the top follow once nobody presses;
+// pictures come in the size they're shown.
 'use strict';
 
 (() => {
@@ -176,7 +177,6 @@
   }
   function draw() {
     const page = top(), box = $('#rows');
-    box.className = 'jump';  // (a new page stands where it belongs, nothing slides there)
     box.innerHTML = page.rows.length ? '<div class="all">' + page.rows.map((r) => '<section class="shelf">' + (page.snap ? '<h2>' + esc(r.name) + '</h2>' : '') +
       '<div class="strip' + (r.name === 'seasons' ? ' seasons' : '') + '">' + r.items.map((x) => x.html).join('') + '</div></section>').join('') + '</div><div id="ring"></div>'
       : '<p class="empty">Nothing here yet. Plug the drive into the server, and what’s on it shows up here.</p>';
@@ -218,7 +218,7 @@
     if (r.x !== x) { r.x = x; slide(r.strip, -x, 0); }
     if (page.y !== y) { page.y = y; slide($('#rows .all'), 0, -y); }
     page.rows.forEach((o, i) => {
-      const on = 'shelf' + (o === r ? ' on' : i < page.r && o.y < y ? ' past' : '');
+      const on = 'shelf' + (o === r ? ' on' : !page.snap && i < page.r && o.y < y ? ' past' : '');  // (cut off at the top)
       if (o.on !== on) { o.on = on; o.el.className = on; }
     });
     const ring = $('#ring'), wide = box.w + 'x' + r.ringH;
@@ -233,19 +233,18 @@
     const now = Date.now(), quick = now - lastMove < 220;
     lastMove = now;
     clearTimeout(after);
-    after = setTimeout(settle, quick ? 200 : 30);
+    after = setTimeout(settle, quick ? 220 : 110);
   }
   let told = null;
   function settle() {
     const page = top(), r = page.rows[page.r], x = r && r.items[r.c];
     if (!x || !r.els) return;
-    $('#rows').className = '';
     const info = x.info || page.info || '';
     if (info !== told) { told = info; $('#info').innerHTML = info; }
     page.rows.forEach((o, i) => { if (i >= page.r - 1 && i <= page.r + 1) o.els.forEach((el, k) => { if (k > o.c - 4 && k < o.c + 10) picture(el); }); });
     backdrop(url(x.pic || page.pic) || null);
     clearTimeout(after);
-    after = setTimeout(() => { if (top() === page && x.to) fetchAhead(x.to); if (x.seen) x.seen(); }, 180);
+    after = setTimeout(() => { if (top() === page && x.to) fetchAhead(x.to); if (x.seen) x.seen(); }, 250);
   }
   function picture(el) {
     const img = el.querySelector('img[data-src]');
@@ -267,16 +266,10 @@
       const gone = () => old.forEach((i) => i.remove());
       if (!src) return gone();
       const img = new Image();
-      img.decoding = 'async';
-      img.onload = () => {
-        if (shown !== src) return;
-        box.appendChild(img);
-        requestAnimationFrame(() => requestAnimationFrame(() => img.classList.add('in')));
-        setTimeout(gone, 400);
-      };
-      img.onerror = () => { if (shown === src) gone(); };
       img.src = src;
-    }, 300);
+      // (unpacked first, beside everything else; then it is there in one step)
+      img.decode().then(() => { if (shown === src) { box.appendChild(img); gone(); } }, () => { if (shown === src) gone(); });
+    }, 450);
   }
   let noticeTimer = null;
   function notice(text) {

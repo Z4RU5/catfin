@@ -37,14 +37,14 @@ PAGE = {"": ("tv.html", "text/html; charset=utf-8"), "tv.js": ("tv.js", "text/ja
 KEYS = ("up", "down", "left", "right", "ok", "back", "home", "play")
 WAIT = 15          # seconds without a button before a sign of life goes over the line
 KEEP = 64          # buttons remembered for a page whose line broke
-WIDTH = {"poster": 270, "still": 480, "backdrop": 1280}  # a Chromecast takes long to unpack a picture, and to shrink it
+WIDTH = {"poster": 270, "still": 480, "backdrop": 960}  # a Chromecast takes long to unpack a picture, and to shrink it
 _shrinking = threading.BoundedSemaphore(2)
 HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
 
 
 def small(path, kind):
     """The picture as wide as the TV shows it, made once and kept beside the original; the original when that fails."""
-    out = os.path.join(os.path.dirname(path), "tv-%s.jpg" % kind)
+    out = os.path.join(os.path.dirname(path), "tv-%s-%d.jpg" % (kind, WIDTH[kind]))
     with _shrinking:
         try:
             if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(path):
