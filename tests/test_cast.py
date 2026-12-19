@@ -752,7 +752,9 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
             f.write(b"m" * 4000)
         with mock.patch.object(catfin_cast.sound, "measuring", lambda data: (video, None)):
             self.ask("measure")
-        self.assertTrue(wait(lambda: self.ask("status")["item"] == "measure" and self.nest.state == "PLAYING"))
+        self.assertTrue(wait(lambda: self.ask("status")["item"] == "measure" and self.nest.state == "PLAYING" and
+                             self.nest.media["metadata"]["title"].startswith("Measuring"), 10))
+        time.sleep(1)
         self.ask("listen")
         heard = len(self.nest.heard)
         with self.nest.lock:
