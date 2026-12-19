@@ -603,7 +603,7 @@ window.Player = (() => {
     }
     h += '<div class="col"><h4>Subtitles</h4><button data-cc="" class="' + (showing ? '' : 'on') + '">' + I('check') + '<span>Off</span></button>' +
       subs.map((t, i) => '<button data-cc="' + i + '" class="' + (t === showing ? 'on' : '') + '">' + I('check') + '<span>' + Catfin.esc(t.label || t.language) + '</span></button>').join('') + '</div>';
-    m.innerHTML = h + '<p class="hint">Kept for ' + (item.kind === 'episode' ? 'every episode of ' + Catfin.esc(item.show.title) : 'this film') +
+    m.innerHTML = h + '<p class="hint">Kept for ' + (item.kind === 'episode' ? 'every episode of ' + Catfin.esc(item.show.title) : 'this movie') +
       ' where it exists; otherwise your Settings.</p>';
     m.addEventListener('click', (e) => {
       e.stopPropagation();

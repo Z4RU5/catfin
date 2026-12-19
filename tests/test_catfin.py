@@ -269,6 +269,19 @@ class Data(unittest.TestCase):
     def titles(self, row):
         return [x["title"] for x in state.home("me")[row]]
 
+    def test_home_says_when_it_was_added(self):
+        """For sorting the library pages: a film's own time, a series' newest episode."""
+        self.put("Show.S01/Show.S01E01.mkv")
+        self.put("Show.S01/Show.S01E02.mkv")
+        self.put("Film.2020/Film.2020.mkv")
+        library.scan(self.data, do_probe=False)
+        for key, at in (("ep:show|s01e001", 100), ("ep:show|s01e002", 300), ("film:film|2020", 200)):
+            db.run("UPDATE items SET added_at=? WHERE id=?", (at, library.item_id(key)))
+        h = state.home("me")
+        self.assertEqual((h["shows"][0]["added"], h["films"][0]["added"]), (300, 200))
+        state.set_watched("me", library.item_id("film:film|2020"), True)
+        self.assertEqual(state.home("me")["watched"][0]["added"], 200)
+
     def test_watched_and_gone(self):
         """Deleting what was watched keeps it: the counts, the rows and the place; and it goes on when the files return."""
         paths = [self.put("Show.S01/Show.S01E0%d.mkv" % i) for i in range(1, 7)]

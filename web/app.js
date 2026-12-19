@@ -1,4 +1,4 @@
-// Catfin's app: one page, hash routes (#/, #/show/<id>, #/film/<id>, #/play/<id>, #/drive, #/downloads, #/about;
+// Catfin's app: one page, hash routes (#/, #/series, #/movies, #/show/<id>, #/film/<id>, #/play/<id>, #/drive, #/downloads, #/about;
 // and the audiobooks' #/books, #/book/<id>, #/listen/<id>: books.js).
 // Three places a video can be: on the drive (the shelf, remembered while it is unplugged), on the server ("ready",
 // after "Get ready": it streams anywhere) and on this phone (downloaded, plays without the network). The person only
@@ -428,25 +428,94 @@ function drawHome(d) {
     }
     h += '</div></section>';
   }
-  // `past`: the rows of what was watched, where not being ready is nothing to point out, and your rating shows
-  const posters = (list, past) => list.map((x) => {
-    const isShow = x.kind === 'show', gone = x.gone && !onPhone(x.id);
-    const away = past ? gone : isShow ? x.on_server === 0 : !playable(x);
-    const coming = isShow ? x.busy : preparing(x);
-    const meta = gone ? 'Not on the drive' : coming ? (coming.word || 'Getting ready') : away ? 'Not ready yet'
-      : isShow ? seasonsHere(x.seasons) : [x.year || x.first_year, x.stereo ? '3D' : ''].filter(Boolean).join(' · ');
-    return '<a class="card' + (away ? ' away' : '') + '" href="#/' + x.kind + '/' + x.id + '"><div class="img">' +
-      (x.art.poster ? img(x.art.poster, x.title) : '<div class="noart">' + esc(x.title) + '</div>') + '</div>' +
-      '<div class="name">' + esc(x.title) + '</div><div class="meta">' +
-      (past && x.rating ? '<span class="yours">' + I('star') + x.rating / 2 + '</span>' : '') + esc(meta) + '</div></a>';
-  }).join('');
-  const shelf = (name, list, past, cls = '') => list.length ? '<section class="shelf' + cls + '"><h2>' + name + '</h2><div class="strip">' + posters(list, past) + '</div></section>' : '';
-  h += shelf('Series', d.shows) + shelf('Films', d.films) + shelf('Watched', d.watched, true) +
+  h += doors(d);
+  const shelf = (name, list, past, cls = '', to = '') => list.length ? '<section class="shelf' + cls + '"><h2>' + (to ? '<a href="' + to + '">' + name + I('go') + '</a>' : name) + '</h2><div class="strip">' + list.map((x) => poster(x, past)).join('') + '</div></section>' : '';
+  h += shelf('Series', d.shows, false, '', '#/series') + shelf('Movies', d.films, false, '', '#/movies') + shelf('Watched', d.watched, true) +
     shelf('Not finished', d.stopped, true, d.watched.length ? ' sub' : '');
   if (!['shows', 'films', 'watched', 'stopped'].some((k) => d[k].length)) h += '<div class="page"><p class="empty">Nothing here yet. Plug the drive into ' + esc(HOST) + ', and what’s on it shows up here.</p></div>';
   draw(h);
   paint(view);
 }
+
+// A title as a card. `past`: it was watched (or stopped partway and deleted), so not being ready is nothing to point out,
+// and your rating shows
+function poster(x, past) {
+  const isShow = x.kind === 'show', gone = x.gone && !onPhone(x.id);
+  const away = past ? gone : isShow ? x.on_server === 0 : !playable(x);
+  const coming = isShow ? x.busy : preparing(x);
+  const meta = gone ? 'Not on the drive' : coming ? (coming.word || 'Getting ready') : away ? 'Not ready yet'
+    : isShow ? seasonsHere(x.seasons) : [x.year || x.first_year, x.stereo ? '3D' : ''].filter(Boolean).join(' · ');
+  return '<a class="card' + (away ? ' away' : '') + '" href="#/' + x.kind + '/' + x.id + '"><div class="img">' +
+    (x.art.poster ? img(x.art.poster, x.title) : '<div class="noart">' + esc(x.title) + '</div>') + '</div>' +
+    '<div class="name">' + esc(x.title) + '</div><div class="meta">' +
+    (past && x.rating ? '<span class="yours">' + I('star') + x.rating / 2 + '</span>' : '') + esc(meta) + '</div></a>';
+}
+
+// ---------- the whole library: all series or all movies on one page, opened from Home (its two big tiles, the rows' headings)
+const SHELVES = { series: { kind: 'show', name: 'Series' }, movies: { kind: 'film', name: 'Movies' } };
+// everything of one kind that Home knows, also what its Watched and Not finished rows hold
+function allOf(d, kind) {
+  const past = [...d.watched, ...d.stopped].filter((x) => x.kind === kind).map((x) => ({ ...x, past: true }));
+  return [...(kind === 'show' ? d.shows : d.films), ...past];
+}
+function doors(d) {
+  const tiles = Object.entries(SHELVES).map(([page, s]) => {
+    const all = allOf(d, s.kind), pic = all.find((x) => x.art.backdrop);
+    return all.length ? '<a class="door" href="#/' + page + '">' + (pic ? img(pic.art.backdrop) : '') + '<b>' + s.name + '</b><small>' + all.length + '</small></a>' : '';
+  }).join('');
+  return tiles && '<div class="doors">' + tiles + '</div>';
+}
+const byTitle = (a, b) => a.title.replace(/^(the|an?) /i, '').localeCompare(b.title.replace(/^(the|an?) /i, ''), undefined, { numeric: true });
+const yearOf = (x) => x.year || x.first_year || 0;
+const SORTS = {
+  added: ['Recently added', (a, b) => (b.added || 0) - (a.added || 0)],
+  title: ['Title', () => 0],       // (equal in any order: by title)
+  year: ['Release year', (a, b) => yearOf(b) - yearOf(a)],
+  imdb: ['IMDb rating', (a, b) => (b.imdb || 0) - (a.imdb || 0)],
+};
+const SHOWN = {
+  all: ['All', () => true],
+  ready: ['Ready to watch', (x) => (x.kind === 'show' ? x.on_server > 0 : playable(x))],
+  new: ['Not watched', (x) => (x.kind === 'show' ? x.watched < x.total : !x.watched)],
+  watched: ['Watched', (x) => (x.kind === 'show' ? x.watched === x.total : x.watched)],
+};
+const looking = {};                // by page: what was typed and which ones are shown, while Catfin stays open
+const sortKey = (page) => 'catfin.sort.' + page;
+function sortOf(page) {
+  let s = null;
+  try { s = localStorage.getItem(sortKey(page)); } catch (_) { /* no storage */ }
+  return SORTS[s] ? s : 'added';
+}
+async function library(page) {
+  const d = await load('/api/home');
+  const { kind, name } = SHELVES[page], all = allOf(d, kind), now = looking[page] = looking[page] || { text: '', shown: 'all' };
+  driveOn = d.drive.connected;
+  draw('<div class="page lib"><h1>' + name + '</h1>' + (all.length ? '<div class="libtools"><label class="find">' + I('search') +
+    '<input type="search" placeholder="Search" aria-label="Search ' + name.toLowerCase() + '" autocomplete="off" spellcheck="false" enterkeyhint="search" value="' + esc(now.text) + '"></label>' +
+    '<button class="act" data-sort aria-label="Sort"></button></div>' +
+    '<div class="seasons">' + Object.entries(SHOWN).map(([k, [word]]) => '<button data-shown="' + k + '">' + word + '</button>').join('') + '</div>' : '') +
+    '<div class="grid"></div></div>');
+  const fill = () => {
+    const want = plain(now.text), test = SHOWN[now.shown][1], order = SORTS[sortOf(page)];
+    const list = all.filter((x) => test(x) && plain(x.title).includes(want)).sort((a, b) => order[1](a, b) || byTitle(a, b));
+    $('.grid', view).innerHTML = list.map((x) => poster(x, x.past)).join('') ||
+      '<p class="empty">' + (all.length ? 'Nothing matches.' : 'Nothing here yet.') + '</p>';
+    if (!all.length) return;
+    $('[data-sort]', view).innerHTML = I('sort') + '<span>' + order[0] + '</span>';
+    view.querySelectorAll('[data-shown]').forEach((b) => { b.classList.toggle('on', b.dataset.shown === now.shown); b.setAttribute('aria-pressed', b.dataset.shown === now.shown); });
+  };
+  fill();
+  if (!all.length) return;
+  const field = $('.find input', view);
+  field.addEventListener('input', () => { now.text = field.value; fill(); });
+  field.addEventListener('keydown', (e) => { if (e.key === 'Enter') field.blur(); });  // (puts the phone's keyboard away)
+  view.querySelectorAll('[data-shown]').forEach((b) => b.addEventListener('click', () => { now.shown = b.dataset.shown; fill(); }));
+  $('[data-sort]', view).addEventListener('click', () => choose('Sort by', Object.entries(SORTS).map(([k, [word]]) => ({
+    t: word, on: k === sortOf(page), go: () => { try { localStorage.setItem(sortKey(page), k); } catch (_) { /* no storage */ } fill(); } }))));
+}
+// for searching: small letters without their accents, and the few that don't come apart as the letter one types for them
+const LETTERS = { æ: 'ae', đ: 'd', ı: 'i', ł: 'l', ø: 'o', œ: 'oe', ß: 'ss' };
+const plain = (s) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[æđıłøœß]/g, (c) => LETTERS[c]).trim();
 
 function driveNote(d) {
   if (!d) return '';
@@ -693,7 +762,7 @@ async function downloads(offline = false) {
     h += '<div class="note">' + I('download') + '<span class="grow"><b>' + waiting + ' waiting</b> to get ready first. They download by themselves after that, while Catfin is open.</span></div>';
   }
   if (!list.length && !waiting) {
-    h += '<p class="empty">Nothing downloaded yet. Tap <b>Download</b> on any episode, film or book to have it without internet. Best at home, on Wi-Fi.</p>';
+    h += '<p class="empty">Nothing downloaded yet. Tap <b>Download</b> on any episode, movie or book to have it without internet. Best at home, on Wi-Fi.</p>';
   }
   h += '<ul class="list">';
   for (const d of list) {
@@ -745,10 +814,10 @@ async function setPref(key, v) {
 async function about() {
   const [s, p] = await Promise.all([load('/api/status'), prefs(true)]);
   let h = '<div class="page"><h1>Settings</h1>' +
-    '<h2>Films and series</h2><div class="sets" id="prefs">' + prefRows(p) + '</div>' +
+    '<h2>Movies and series</h2><div class="sets" id="prefs">' + prefRows(p) + '</div>' +
     '<h2>Audiobooks <small>on this ' + THIS + '</small></h2>' + window.Books.settings() +
     '<h2>About Catfin</h2><dl class="kv">' +
-    '<dt>Library</dt><dd>' + s.shows + ' series, ' + s.episodes + ' episodes, ' + s.films + ' films' + (s.books ? ', ' + plural(s.books, 'audiobook') : '') + '</dd>' +
+    '<dt>Library</dt><dd>' + s.shows + ' series, ' + s.episodes + ' episodes, ' + plural(s.films, 'movie') + (s.books ? ', ' + plural(s.books, 'audiobook') : '') + '</dd>' +
     '<dt>Space</dt><dd>' + bytes(s.server_bytes) + ' used on ' + esc(HOST) + ', ' + bytes(s.free_bytes) + ' free</dd>' +
     (s.converting ? '<dt>Getting ready</dt><dd>' + esc(s.converting.rel_path.split('/').pop()) + ' · ' + Math.round((s.converting.progress || 0) * 100) + '%' + (s.convert_queue > 1 ? ' · ' + (s.convert_queue - 1) + ' more' : '') + '</dd>' : '') +
     '<dt>Version</dt><dd>' + esc(s.version) + '</dd></dl>' +
@@ -930,6 +999,7 @@ async function route(fresh = false, place = null) {  // `place`: where the page 
   const first = drawn === null, slow = first && page !== 'play' && setTimeout(() => { if ((location.hash || '#/') === hash) slowStart(); }, 4000);
   try {
     if (!page) await home();
+    else if (SHELVES[page]) await library(page);
     else if (page === 'show') await show(id);
     else if (page === 'film') await film(id);
     else if (page === 'episode') await episode(id);
@@ -1001,7 +1071,7 @@ window.addEventListener('hashchange', (e) => {
 // goes to Home instead of out of the app
 (function homeUnderneath() {
   const start = location.hash || '#/';
-  if (start !== '#/' && /^#\/(play|show|film|episode|book|listen)\//.test(start) && history.length <= 2) {
+  if (start !== '#/' && /^#\/((play|show|film|episode|book|listen)\/|series|movies)/.test(start) && history.length <= 2) {
     history.replaceState(null, '', '#/');
     history.pushState(null, '', start);
     trail.push('#/');

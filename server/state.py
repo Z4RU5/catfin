@@ -276,7 +276,7 @@ def home(user):
     def put(x, finished, at, added):
         row = "watched" if finished else "stopped" if x["gone"] else x["kind"] + "s"
         ready = x["on_server"] if x["kind"] == "show" else x["playable"]
-        rows[row].append((_row_order(x["id"], at, ready, added), x))
+        rows[row].append((_row_order(x["id"], at, ready, added), dict(x, added=added)))
 
     for s in db.rows("SELECT * FROM items WHERE kind='show'"):
         its = episodes(s["id"], seen)

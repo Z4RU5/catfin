@@ -44,6 +44,8 @@ Android there is also a small app around it, which your own server hands out. No
   release, and it goes on where you were. Only what you never started disappears with its files.
 - **Rows that change.** What you have started comes first, then what is ready to watch, then what is new; the rest is
   shuffled once a day and stays the same within the day.
+- **All series, all movies.** Home leads to a page for each: every title as a poster, with a search box, sorted by when it was
+  added, title, year or IMDb rating, and all of them or only what is ready, not watched or watched.
 - **Downloads to the phone**, to watch offline; the place you reach offline is sent back when you are online again.
 - **Audiobooks, in a room of their own.** The Books page takes its colour from the cover of the book you are in, and shows
   where you are: the whole book as a line with a piece for every chapter, each as long as the chapter. The player has skips
