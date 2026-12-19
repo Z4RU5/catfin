@@ -768,7 +768,7 @@ window.Player = (() => {
   }
   window.Cast.onChange((t, ended) => {
     if (!root || !casting || moving) return;
-    if (ended) return tvStopped(ended.why);
+    if (ended) return window.Cast.menu() ? toMenu() : tvStopped(ended.why);
     if (t.item !== item.id) {  // the TV went on to the next episode
       moving = true;
       return Catfin.closeLayers().then(() => {
@@ -804,9 +804,17 @@ window.Player = (() => {
     });
     if (id && root) goTo(id);
   }
-  async function stopTv() {
+  async function stopTv(how = 'stop') {  // 'close': without going back to the menu there
     moving = true;  // (its "stopped" is no news here)
-    try { await window.Cast.send('stop'); } catch (_) { /* it had stopped already */ } finally { moving = false; }
+    try { await window.Cast.send(how); } catch (_) { /* it had stopped already */ } finally { moving = false; }
+  }
+  // It is over there and the TV shows Catfin's menu again: this page goes too, and the remote for the menu comes
+  async function toMenu() {
+    if (!window.Cast.menu()) return back();
+    const here = location.hash;
+    await back();
+    for (let i = 0; i < 40 && location.hash === here; i++) await new Promise((ok) => setTimeout(ok, 50));  // (a step back takes a moment)
+    window.Cast.remote();
   }
   async function castButton() {
     if (!casting) {
@@ -817,8 +825,8 @@ window.Player = (() => {
     }
     const what = await window.Cast.leave();
     if (!what) return;
-    await stopTv();
-    if (what === 'here') { window.Cast.disconnect(); await load(item.id, true); } else back();
+    await stopTv(what === 'here' ? 'close' : 'stop');
+    if (what === 'here') { window.Cast.disconnect(); await load(item.id, true); } else toMenu();
   }
 
   // ---------- the end, and the next episode
@@ -904,7 +912,7 @@ window.Player = (() => {
   // so the phone's back button after it goes on through the app and never drops out of it.
   function back() {
     const parent = item && item.kind === 'episode' ? '#/show/' + item.show.id : item ? '#/film/' + item.id : '#/';
-    Catfin.goBack(parent);
+    return Catfin.goBack(parent);
   }
 
   // A phone: the video opens in landscape, and the button turns it the other way. The screen is turned without asking
@@ -957,7 +965,7 @@ window.Player = (() => {
     else if (a === 'fs') fullscreen();
     else if (a === 'cc') ccMenu();
     else if (a === 'eps') episodes();
-    else if (a === 'tvstop') stopTv().then(back);
+    else if (a === 'tvstop') stopTv().then(toMenu);
     else if (a === 'mute') video.muted = !video.muted;
     else if (a === 'try') start();
     else if (a === 'cast') castButton();

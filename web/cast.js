@@ -1,13 +1,15 @@
 // Playing on a Chromecast: the server drives it (server/catfin_cast.py), this page is only the remote control and may be
 // closed meanwhile. Cast.video(item) looks like a <video> to the player (player.js), so the same buttons, seek bar,
 // Skip intro and subtitles panel work on the TV. Also here: choosing the TV, and the small bar that shows on every other
-// page while something plays there. The button at the top of the app connects first, with nothing playing yet: from then
-// on whatever is opened on this device plays on that TV, until it is disconnected (or forgotten for a few hours).
+// page while something plays there. The button at the top of the app connects first, with nothing playing yet: the TV then
+// shows Catfin's own menu (tv.js) and this page is the remote for it (remote()). What is picked there, or opened on this
+// device, plays on that TV, until it is disconnected (or forgotten for a few hours).
 'use strict';
 
 window.Cast = (() => {
   const I = (n) => window.icon(n);
   let s = null;            // what plays there, as the server last told it, and `at`: when it told it
+  let menu = null;         // the TV shows Catfin's menu: { device, state, volume, muted }
   let available = false;   // does this server have the cast agent
   let listener = () => {};
   let gen = 0;             // an answer asked for before the latest command is old news
@@ -27,6 +29,13 @@ window.Cast = (() => {
     try { if (tv) localStorage.setItem('catfin.tv', JSON.stringify(tv)); else localStorage.removeItem('catfin.tv'); } catch (_) { /* this visit only */ }
     paintBar();
   }
+  // the menu, where it is on the TV this device is connected to
+  const ours = () => (menu && tv && menu.device.id === tv.id ? menu : null);
+  function disconnect() {
+    const id = tv && tv.id;
+    connect(null);
+    if (id && !s) send('close', { device: id }).catch(() => {});  // (a video there plays on, as it always did)
+  }
   // plays this there: on the TV something plays on already, else on the connected one
   function load(item) {
     return send('load', { item, device: s ? s.device.id : (connected() || {}).id });
@@ -36,8 +45,11 @@ window.Cast = (() => {
   function take(r) {
     if (!r || r.available === undefined) return;
     available = r.available;
-    const was = s;
+    const was = s, had = ours();
     s = r.session || null;
+    menu = r.menu || null;
+    if (ours() && performance.now() < (hold.volume || {}).until) menu.volume = hold.volume.v;
+    if (ours() && performance.now() < (hold.muted || {}).until) menu.muted = hold.muted.v;
     if (s) {
       s.at = performance.now();
       if (tv && tv.id === s.device.id && Date.now() - tv.t > 60e3) connect(tv);  // still in use
@@ -47,6 +59,8 @@ window.Cast = (() => {
     }
     run();
     if (s && s.note && s.note !== (was && was.note)) Catfin.toast(Catfin.esc(s.note), 6000);  // (the sound came back to the TV)
+    paintRemote();
+    if (had && !s && !menu && r.ended && r.ended.why) Catfin.toast(Catfin.esc(r.ended.why), 6000);
     if (was && !s) {
       const e = r.ended || {};
       if (e.why) Catfin.toast(Catfin.esc(e.why), 6000);
@@ -70,16 +84,16 @@ window.Cast = (() => {
   }
   const tell = (what, more) => send(what, more).catch((e) => Catfin.toast(Catfin.esc(e instanceof Catfin.NoNetwork ? 'No connection to ' + Catfin.host() + '.' : e.message)));
 
-  // while something plays: the clock every half second, the server every second
+  // while something plays, or the menu is there: the clock every half second, the server every second
   function run() {
     paintBar();
     volumeKeys();
-    if (!s) { clearInterval(timer); timer = null; return; }
+    if (!s && !ours()) { clearInterval(timer); timer = null; return; }
     if (timer) return;
     timer = setInterval(() => {
-      if (document.hidden || !s) return;
+      if (document.hidden) return;
       beat += 1;
-      if (beat % 2) refresh(); else listener(s, null);
+      if (beat % 2) refresh(); else if (s) listener(s, null);
     }, 500);
   }
 
@@ -119,39 +133,41 @@ window.Cast = (() => {
     };
   }
   function setVolume(level) {
-    if (s) s.volume = level;
+    const on = s || ours();
+    if (on) on.volume = level;
     keep('volume', level, 2000);
-    if (s && s.muted && level > 0) { s.muted = false; keep('muted', false, 2000); }  // (the server does the same)
+    if (on && on.muted && level > 0) { on.muted = false; keep('muted', false, 2000); }  // (the server does the same)
     clearTimeout(volumeTimer);
     volumeTimer = setTimeout(() => tell('volume', { level }), 120);
   }
 
   function louder(by) {
-    if (!s || s.volume === null) return;
-    setVolume(Math.max(0, Math.min(1, Math.round((s.volume + by) * 100) / 100)));
-    listener(s, null);
+    const on = s || ours();
+    if (!on || on.volume === null) return;
+    setVolume(Math.max(0, Math.min(1, Math.round((on.volume + by) * 100) / 100)));
+    if (s) listener(s, null); else paintRemote();
   }
-  // in the Android app: the phone's own volume buttons, on every page while the TV plays
+  // in the Android app: the phone's own volume buttons, on every page while the TV plays or shows the menu
   let keys = false;
   function volumeKeys() {
-    const on = !!s && s.volume !== null;
+    const tvOn = s || ours(), on = !!tvOn && tvOn.volume !== null;
     if (!window.Native || on === keys) return;
     keys = on;
     window.Native.casting(on, (by) => {
       louder(by * 0.05);
-      if (s && !document.body.classList.contains('playing')) Catfin.toast(Catfin.esc(s.device.name) + ': sound ' + Math.round(s.volume * 100) + '%', 1200);
+      const now = s || ours();
+      if (now && !remoteBox && !document.body.classList.contains('playing')) Catfin.toast(Catfin.esc(now.device.name) + ': sound ' + Math.round(now.volume * 100) + '%', 1200);
     });
   }
 
   // ---------- choosing
   // Which Chromecast? Starts the video there; true once the server has taken it on.
-  // Without a video it only connects.
+  // Without a video it connects, and the TV shows the menu.
   function choose(id, position) {
     return Catfin.sheet(id ? 'Play on a TV' : 'Connect to a TV', (box, close) => {
       const start = async (device, name) => {
-        if (!id) { connect({ id: device, name }); return close(true); }
         box.innerHTML = '<p class="cast-wait"><span class="dot"></span>Starting on ' + Catfin.esc(name) + '…</p>';
-        try { await send('load', { item: id, device, position }); connect({ id: device, name }); close(true); } catch (e) { look(e.message); }
+        try { await (id ? send('load', { item: id, device, position }) : send('menu', { device })); connect({ id: device, name }); close(true); } catch (e) { look(e.message); }
       };
       const look = async (error) => {
         const head = error ? '<p>' + Catfin.esc(error) + '</p>' : '';
@@ -213,13 +229,112 @@ window.Cast = (() => {
   // the button at the top of the app
   async function button() {
     if (s) { location.hash = '#/play/' + s.item; return; }
-    if (!connected()) { await choose(); return; }
+    if (connected() || await choose()) remote();
+  }
+  async function manage() {
     const what = await Catfin.sheet('Connected to ' + tv.name, (box, close) => {
       box.innerHTML = '<p>What you open on this device plays on ' + Catfin.esc(tv.name) + '.</p><div class="sheet-btns"><button class="btn" data-v="other">Another TV</button><button class="btn main" data-v="off">Disconnect</button></div>';
       box.querySelectorAll('[data-v]').forEach((b) => b.addEventListener('click', () => close(b.dataset.v)));
     });
-    if (what === 'off') connect(null);
-    else if (what === 'other') await choose();
+    if (what === 'off') { await closeRemote(); disconnect(); }
+    else if (what === 'other' && await choose()) { run(); paintRemote(); }  // (the remote is for that one now)
+  }
+
+  // ---------- the remote for the menu on the TV: it lies over the page it was opened on (a layer: back puts it away)
+  let remoteBox = null, leaveRemote = null;
+  let waiting = [], sending = false;
+  async function pressKey(key) {  // several quick presses go together, in their order
+    waiting.push(key);
+    if (navigator.vibrate) navigator.vibrate(8);
+    if (sending) return;
+    sending = true;
+    try {
+      while (waiting.length && connected()) {
+        const keys = waiting.splice(0, 30);
+        tv.t = Date.now();
+        await send('key', { key: keys.join(' '), device: tv.id });
+      }
+    } catch (e) {
+      Catfin.toast(Catfin.esc(e instanceof Catfin.NoNetwork ? 'No connection to ' + Catfin.host() + '.' : e.message));
+    } finally { waiting = []; sending = false; }
+  }
+  function remote() {
+    if (remoteBox || !connected()) return;
+    if (!s && !ours()) send('menu', { device: tv.id }).catch((e) => Catfin.toast(Catfin.esc(e instanceof Catfin.NoNetwork ? 'No connection to ' + Catfin.host() + '.' : e.message), 6000));
+    const key = (k, icon, label, cls = '') => '<button class="' + cls + '" data-key="' + k + '" aria-label="' + label + '">' + I(icon) + '</button>';
+    const box = remoteBox = document.createElement('div');
+    box.className = 'remote';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-label', 'Remote control');
+    box.innerHTML = '<div class="head"><button class="pbtn" data-r="close" aria-label="Put the remote away">' + I('down') + '</button><p aria-live="polite"><small></small><b></b></p><button class="pbtn on" data-r="tv" aria-label="The TV">' + I('cast') + '</button></div>' +
+      '<div class="pad">' + key('up', 'down', 'Up', 'up') + key('left', 'back', 'Left', 'left') + '<button class="ok" data-key="ok">OK</button>' + key('right', 'back', 'Right', 'right') + key('down', 'down', 'Down', 'down') + '</div>' +
+      '<div class="keys"><button data-key="back">' + I('back') + '<small>Back</small></button><button data-key="play">' + I('play') + '<small>Play</small></button><button data-key="home">' + I('home') + '<small>Home</small></button></div>' +
+      '<div class="vol"><button class="pbtn" data-r="mute" aria-label="Sound on the TV"></button><input type="range" min="0" max="100" aria-label="Volume on the TV"></div>' +
+      '<p class="also">Or pick something in the app: it plays on the TV too.</p>';
+    document.body.appendChild(box);
+    leaveRemote = Catfin.layer(dropRemote);
+    // an arrow held down goes on by itself
+    let held = null;
+    const letGo = () => { clearTimeout(held); held = null; };
+    box.addEventListener('pointerdown', (e) => {
+      const b = e.target.closest('[data-key]');
+      if (!b || e.button > 0) return;
+      const k = b.dataset.key;
+      let more = 40;  // (should the finger's leaving ever get lost)
+      const again = () => { if (document.hidden || !remoteBox || !more--) return letGo(); pressKey(k); held = setTimeout(again, 170); };
+      letGo();
+      pressKey(k);
+      if (['up', 'down', 'left', 'right'].includes(k)) held = setTimeout(again, 450);
+    });
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach((t) => box.addEventListener(t, letGo));
+    box.addEventListener('contextmenu', (e) => e.preventDefault());
+    box.addEventListener('click', (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      if (b.dataset.key) { if (e.detail === 0) pressKey(b.dataset.key); }  // (from a keyboard: there was no pointer)
+      else if (b.dataset.r === 'close') closeRemote();
+      else if (b.dataset.r === 'tv') manage();
+      else if (b.dataset.r === 'mute' && ours()) { const on = !menu.muted; menu.muted = on; keep('muted', on, 2000); tell('volume', { muted: on }); paintRemote(); }
+    });
+    const vol = box.querySelector('.vol input');
+    vol.addEventListener('input', () => setVolume(vol.value / 100));
+    remoteShown = '';
+    paintRemote();
+    run();
+  }
+  let remoteShown = '';
+  function paintRemote() {
+    if (!remoteBox) return;
+    if (s) {  // something plays there now: the player is the remote for that
+      const to = '#/play/' + s.item;
+      closeRemote().then(() => { if (s && location.hash !== to) location.hash = to; });
+      return;
+    }
+    if (!tv) { closeRemote(); return; }
+    const m = ours(), on = m && m.volume !== null;
+    const want = [tv.name, m && m.state, on, m && m.muted].join();
+    if (want !== remoteShown) {
+      remoteShown = want;
+      remoteBox.querySelector('.head small').textContent = !m ? 'Press any button to open the menu on' : m.state === 'open' ? 'Remote for' : 'Opening the menu on';
+      remoteBox.querySelector('.head b').textContent = tv.name;
+      remoteBox.classList.toggle('wait', !!m && m.state !== 'open');
+      remoteBox.querySelector('.vol').style.visibility = on ? '' : 'hidden';
+      remoteBox.querySelector('[data-r=mute]').innerHTML = I(m && m.muted ? 'mute' : 'volume');
+    }
+    const v = remoteBox.querySelector('.vol input');
+    if (on && !v.matches(':active')) v.value = m.muted ? 0 : Math.round(m.volume * 100);
+  }
+  function dropRemote() {
+    const box = remoteBox;
+    if (!box) return;
+    remoteBox = null;
+    box.classList.add('out');
+    setTimeout(() => box.remove(), 200);
+  }
+  function closeRemote() {
+    if (!remoteBox) return Promise.resolve();
+    dropRemote();
+    return leaveRemote();
   }
 
   // ---------- the bar on the other pages
@@ -241,7 +356,7 @@ window.Cast = (() => {
     shown = want;
     if (!on) return;
     if (!s) {
-      bar.innerHTML = '<span class="what">' + I('cast') + '<span class="grow"><b>Connected to ' + Catfin.esc(on.name) + '</b><span>Pick something to play there</span></span></span>' +
+      bar.innerHTML = '<button class="what" data-c="remote">' + I('cast') + '<span class="grow"><b>Connected to ' + Catfin.esc(on.name) + '</b><span>Tap here for the remote</span></span></button>' +
         '<button class="pbtn" data-c="off" aria-label="Disconnect">' + I('x') + '</button>';
       return;
     }
@@ -252,12 +367,13 @@ window.Cast = (() => {
   document.addEventListener('click', (e) => {
     const b = e.target.closest('#castbar [data-c]');
     if (!b) return;
-    if (b.dataset.c === 'off') connect(null);
+    if (b.dataset.c === 'off') disconnect();
+    else if (b.dataset.c === 'remote') remote();
     else if (b.dataset.c === 'stop') tell('stop');
     else { press(s.state === 'paused' ? 'playing' : 'paused'); paintBar(); }
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   window.addEventListener('load', () => { document.getElementById('casttop').addEventListener('click', button); refresh(); });
 
-  return { refresh, send, load, video, choose, leave, setVolume, louder, disconnect: () => connect(null), ready: () => !!s || (available && !!connected()), session: () => s, available: () => available, onChange: (fn) => { listener = fn; } };
+  return { refresh, send, load, video, choose, leave, setVolume, louder, disconnect, remote, menu: ours, ready: () => !!s || (available && !!connected()), session: () => s, available: () => available, onChange: (fn) => { listener = fn; } };
 })();

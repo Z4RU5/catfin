@@ -1,5 +1,6 @@
 """A stand-in Chromecast for the tests and for trying the remote control without a TV: it speaks the same protocol, reads
-the video's first bytes and the subtitles from the address it is given, and then only counts the seconds.
+the video's first bytes and the subtitles from the address it is given, and then only counts the seconds. Given a page to
+show (DashCast), it asks that for the remote's buttons, as Catfin's menu does, and writes them down.
 
   python tests/fake_chromecast.py cert.pem key.pem [port]     with a self-signed certificate, as a real one has
 """
@@ -16,6 +17,8 @@ import urllib.request
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server"))
 import castv2  # noqa: E402
 
+DASHCAST, NS_DASHCAST = "84912283", "urn:x-cast:com.madmod.dashcast"
+
 
 class FakeChromecast:
     def __init__(self, port=0, tls=None, speed=1.0, log=None, can_rate=True, seek_cost=0.0):
@@ -31,6 +34,9 @@ class FakeChromecast:
         self.media, self.media_id = None, 0   # {contentId, ...} as loaded
         self.state, self.reason, self.pos, self.t, self.tracks = "IDLE", None, 0.0, time.monotonic(), []
         self.heard, self.fetched = [], {}     # every message type; url -> (status, bytes)
+        self.page, self.pages, self.pressed = None, 0, []  # the page it shows, how many it was sent to, the buttons that page heard
+        self.shows_pages = True               # False: DashCast starts, but the page never comes
+        self.launch_takes = 0                 # seconds until an app that was asked for is there
         self.deaf = 0                         # so many STOPs are lost, as a real one does when the sender hangs up
         threading.Thread(target=self._accept, daemon=True).start()
         threading.Thread(target=self._clock, daemon=True).start()
@@ -52,6 +58,23 @@ class FakeChromecast:
             self.app = {"appId": "OTHER", "sessionId": "x", "transportId": "other", "displayName": "Something else"}
             self.state = "IDLE"
             self._tell_device()
+
+    def _show(self, url, session):
+        """What the menu's page does: it loads, then asks for buttons until something else is on the screen."""
+        here = lambda: self.app and self.app["sessionId"] == session  # noqa: E731
+        try:
+            for part in ("", "home"):
+                urllib.request.urlopen(url + part, timeout=5).close()
+            n = 0
+            while here():
+                with urllib.request.urlopen("%skeys?after=%d" % (url, n), timeout=30) as r:
+                    d = json.load(r)
+                if here():
+                    n = d["n"]
+                    self.pressed += d["keys"]
+                    self.log("BUTTONS", " ".join(d["keys"]))
+        except (OSError, ValueError):
+            pass
 
     def position(self):
         return self.pos + (max(0.0, time.monotonic() - self.t) * self.speed * self.rate if self.state == "PLAYING" else 0)
@@ -136,17 +159,32 @@ class FakeChromecast:
         if kind == "PING":
             return self._send(c, dest, src, ns, {"type": "PONG"})
         if ns == castv2.NS_RECEIVER:
+            if kind == "LAUNCH" and self.launch_takes and not m.get("late"):
+                def later():
+                    time.sleep(self.launch_takes)
+                    with self.lock:
+                        self._hear(c, src, dest, ns, {**m, "late": True})
+                threading.Thread(target=later, daemon=True).start()
+                return
             if kind == "LAUNCH":
                 self.apps_started += 1
-                self.app = {"appId": m["appId"], "sessionId": "s%d" % self.apps_started, "transportId": "t%d" % self.apps_started, "displayName": "Default Media Receiver"}
+                page = m["appId"] == DASHCAST
+                self.app = {"appId": m["appId"], "sessionId": "s%d" % self.apps_started, "transportId": "t%d" % self.apps_started,
+                            "displayName": "DashCast" if page else "Default Media Receiver", "namespaces": [{"name": NS_DASHCAST if page else castv2.NS_MEDIA}]}
+                self.media, self.state, self.page = None, "IDLE", None
             elif kind == "STOP" and self.deaf:
                 self.deaf -= 1
                 return
             elif kind == "STOP":
-                self.app, self.media, self.state = None, None, "IDLE"
+                if self.app and m.get("sessionId") == self.app["sessionId"]:
+                    self.app, self.media, self.state, self.page = None, None, "IDLE", None
             elif kind == "SET_VOLUME":
                 self.volume.update(m["volume"])
             return self._tell_device(c, rid)
+        if ns == NS_DASHCAST and self.app and dest == self.app["transportId"] and self.page is None and self.shows_pages:
+            self.page, self.pages = m["url"], self.pages + 1  # (it has left for that page: no second message reaches it)
+            threading.Thread(target=self._show, args=(m["url"], self.app["sessionId"]), daemon=True).start()
+            return
         if ns != castv2.NS_MEDIA or not self.app or dest != self.app["transportId"]:
             return
         if kind == "LOAD":

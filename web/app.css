@@ -515,5 +515,34 @@ body.casting main { padding-bottom: calc(156px + env(safe-area-inset-bottom)); }
 body.casting .pickbar { bottom: calc(136px + env(safe-area-inset-bottom)); }
 body.casting:not(.playing) .toast { bottom: calc(142px + env(safe-area-inset-bottom)); }
 @media (min-width: 900px) { .castbar { left: auto; right: 24px; bottom: 24px; width: 400px; } }
+/* the remote for the menu on the TV (cast.js) */
+.castbar .what { text-align: left; }
+.remote { position: fixed; inset: 0; z-index: 50; background: var(--bg); display: flex; flex-direction: column; align-items: center; justify-content: space-between; gap: 12px;
+  padding: calc(10px + env(safe-area-inset-top)) 24px calc(18px + env(safe-area-inset-bottom)); user-select: none; -webkit-user-select: none; touch-action: manipulation; animation: up .25s var(--ease); }
+.remote.out { opacity: 0; transition: opacity .2s; }
+.remote .head { width: 100%; max-width: 480px; display: flex; align-items: center; }
+.remote .head p { flex: 1; min-width: 0; margin: 0; text-align: center; }
+.remote .head small { display: block; font-size: 12.5px; font-weight: 550; color: var(--dim); }
+.remote .head b { display: block; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.remote .head .on { color: var(--ok); }
+.remote .pad { position: relative; flex: none; width: min(300px, 76vw, 46vh); height: min(300px, 76vw, 46vh); border-radius: 50%; background: var(--s2); transition: opacity .3s; }
+.remote.wait .pad, .remote.wait .keys { opacity: .5; }
+.remote .pad button { position: absolute; display: grid; place-items: center; width: 34%; height: 34%; border-radius: 50%; touch-action: none; }
+.remote .pad button:active, .remote .keys button:active { background: #ffffff24; }
+.remote .pad .i { width: 32px; height: 32px; }
+.remote .pad .up { left: 33%; top: 0; } .remote .pad .up .i { transform: rotate(180deg); }
+.remote .pad .down { left: 33%; bottom: 0; }
+.remote .pad .left { left: 0; top: 33%; }
+.remote .pad .right { right: 0; top: 33%; } .remote .pad .right .i { transform: rotate(180deg); }
+.remote .pad .ok { left: 33%; top: 33%; background: #fff; color: #0a0a0b; font-size: 19px; font-weight: 750; }
+.remote .pad .ok:active { background: #d4d4d8; transform: scale(.96); }
+.remote .keys { width: 100%; max-width: 340px; display: flex; justify-content: space-between; transition: opacity .3s; }
+.remote .keys button { display: grid; justify-items: center; gap: 6px; width: 84px; padding: 12px 0; border-radius: 14px; }
+.remote .keys .i { width: 26px; height: 26px; }
+.remote .keys small { font-size: 12.5px; font-weight: 600; color: var(--dim); }
+.remote .vol { width: 100%; max-width: 360px; display: flex; align-items: center; gap: 8px; }
+.remote .vol input { flex: 1; min-width: 0; height: 44px; accent-color: #fff; }
+.remote .also { margin: 0; color: var(--dim); font-size: 13.5px; text-align: center; }
+@media (max-height: 560px) { .remote { flex-flow: row wrap; justify-content: space-evenly; padding-top: 4px; } .remote .head { flex-basis: 100%; max-width: none; } .remote .pad { width: 56vh; height: 56vh; } .remote .keys { width: 260px; } .remote .vol { width: 220px; } .remote .also { display: none; } }
 .cast-wait { display: flex; align-items: center; gap: 12px; }
 .cast-wait .dot { width: 18px; height: 18px; border-radius: 50%; border: 2px solid #ffffff30; border-top-color: #fff; animation: spin .9s linear infinite; flex: none; }

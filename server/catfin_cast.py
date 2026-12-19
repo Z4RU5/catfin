@@ -8,9 +8,12 @@ anywhere on the tailnet) is only the remote control, and may be closed while the
 own because it is the one part that talks to the home network; the web service stays on localhost and asks it through a
 Unix socket (cast.py).
 
+- Connected, with nothing playing, the TV shows Catfin's own menu (tvmenu.py) and the app is its remote control; what is
+  picked, there or in the app, plays, and then the menu comes back.
 - It finds the Chromecasts (castv2.py), starts Google's own plain player on the chosen one and gives it an address.
 - That address is a small web server (port 8197) that exists only while something is cast, answers only the Chromecast in
-  use, and only under a long random path that is new for every video. It serves that one video, its subtitles and poster.
+  use, and only under a long random path that is new for every video. It serves that one video, its subtitles and poster,
+  and under another such path the menu.
 - It saves the place every 10 s like the player does, goes on to the next episode at the end, and picks up a new copy of
   the file (another soundtrack) by itself. Lost Wi-Fi: it looks for the running player again for a minute.
 """
@@ -36,13 +39,20 @@ import db  # noqa: E402
 import probe  # noqa: E402
 import state  # noqa: E402
 import stream  # noqa: E402
+import tvmenu  # noqa: E402
 
 APP = "CC1AD845"      # Google's Default Media Receiver: a plain video player every Chromecast has
+MENU = "84912283"     # DashCast: a public receiver that shows the address it is given (github.com/madmod/dashcast)
+NS_MENU = "urn:x-cast:com.madmod.dashcast"
 PORT = 8197
 DEVICE = "Chromecast"  # how its saves are marked (state.device)
 SAVE_EVERY, ASK_EVERY, PING_EVERY = 10, 5, 5
 SILENT = 20           # seconds without a word from the device: the connection is dead
+LAUNCH_TAKES = 8      # seconds in which an app that was asked for may still appear
 START_WITHIN = 45     # seconds for the player to start, or a video to begin
+MENU_AGAIN = 6        # seconds before a menu that hasn't asked for its page is sent there once more
+MENU_SILENT = 70      # seconds without a word from the menu's page: it is opened anew
+MENU_FOR = 45 * 60    # seconds the menu stays on the TV with nobody touching the remote
 LOST_FOR = 60         # seconds to keep looking for a device that dropped off
 NEWER = ("ultra", "google tv", "android tv", "shield", "streamer")  # models that also play HEVC, VP9 and 10-bit video
 TEXT_STYLE = {"backgroundColor": "#00000000", "foregroundColor": "#FFFFFFFF", "edgeType": "OUTLINE", "edgeColor": "#000000FF",
@@ -120,7 +130,43 @@ class Files(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            db.close()  # (each connection has a thread of its own)
+
+    def menu(self, what, *args):
+        """A question from the menu's page; True when it was one."""
+        m = self.server.menu
+        if not m or not self.path.startswith(m.at + "/") or self.client_address[0] != self.server.shown["host"]:
+            return False
+        self.connection.settimeout(60)  # (a TV that dropped off in the middle of an answer)
+        try:
+            what(m)(self, *args)
+        except OSError:
+            self.close_connection = True  # the TV hung up
+        except Exception as e:  # noqa: BLE001
+            print("the TV's menu: %r" % e, file=sys.stderr, flush=True)
+            self.close_connection = True
+        return True
+
+    def do_POST(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n)) if 0 < n <= 4096 else None
+        except ValueError:
+            body = None
+        self.close_connection = True
+        if not isinstance(body, dict) or not self.menu(lambda m: m.act, body):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
     def answer(self, head=False):
+        if self.menu(lambda m: m.answer, head):
+            return
+        self.connection.settimeout(None)  # (a paused video takes nothing for as long as the pause lasts)
         shown = self.server.shown
         p, who = self.path.split("?")[0], self.client_address[0]
         hit = (shown["files"].get(p) if who == shown["host"] else None) or self.server.sounds.get(who, {}).get(p)
@@ -151,7 +197,7 @@ class FileServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, port, host):
-        self.shown = {"host": host, "files": {}}
+        self.shown, self.menu = {"host": host, "files": {}}, None  # (menu: the session's, tvmenu.py)
         self.owner = None  # the Session it serves
         self.sounds = {}  # the speaker's address: its sound file, when the sound plays on a speaker of its own
         self.connections = set()
@@ -197,34 +243,47 @@ class FileServer(ThreadingHTTPServer):
         self.sounds = {host: {at + "/sound": (path, "audio/mp4")}}
         return at
 
+    def hide(self):
+        """The video is over: its address is gone."""
+        self.shown = {"host": self.shown["host"], "files": {}}
+
 
 # ---------- one evening on one Chromecast
 class Session(threading.Thread):
     """Its thread owns the connection. The app's commands come in from other threads, under the same lock."""
 
-    def __init__(self, agent, device, iid, position=None):
+    def __init__(self, agent, device, iid=None, position=None):
+        """With a video it starts that, without one the menu."""
         super().__init__(daemon=True, name="cast")
         self.agent, self.device = agent, device
         self.lock = threading.RLock()
         self.over, self.why = False, None
         self.channel = self.transport = self.app_session = None
-        self.launched = False
+        self.want, self.launched = APP if iid else MENU, False  # the app that should be on the TV; has it been asked for
+        self.launch_id, self.launched_t = None, 0.0
+        self.stale, self.met = set(), False  # apps that were there before that one; has one of ours ever answered
+        self.old_sounds = set()  # the same for the speaker
         self.asked = self.unattended = 0
         self.volume, self.muted = None, False
-        self.v = None
+        self.v, self.phase, self.media, self.load_id, self.started = None, "opening", None, None, False  # v None: the menu
+        self.since = self.touched = time.monotonic()
+        self.page_asked, self.last = 0.0, None  # last: how the last video ended, for the app
+        self.menu = tvmenu.Menu(agent.data, agent.user, self.play_here)
         self.files = None
         self.speaker, self.delay, self.hold, self.quiet, self.note, self.kick = None, 0.0, False, False, None, False
         self.moved = 0
-        self.load(iid, position)  # refuses before anything starts
+        if iid:
+            self.load(iid, position)  # refuses before anything starts
         self.files = agent.take_files(self, device["host"])
-        self.at = self.files.show(self.v)
+        if iid:
+            self.at = self.files.show(self.v)
 
     # --- what is playing
     def load(self, iid, position=None, paused=False):
         v = source(self.agent.data, self.agent.user, iid, self.device["model"])
         with self.lock:
             self.save()
-            self.v, self.phase, self.media, self.started = v, "loading", None, False
+            self.v, self.phase, self.media, self.started, self.last = v, "loading", None, False, None
             self.start_at = resume_at(v) if position is None else max(0.0, float(position))
             self.pos, self.pos_t = self.start_at, time.monotonic()
             self.autoplay, self.load_id, self.since = not paused, None, time.monotonic()
@@ -233,8 +292,58 @@ class Session(threading.Thread):
             if self.speaker:  # the picture waits, paused, until the speaker has the sound at the same second
                 self.hold, self.hold_since, self.autoplay = self.autoplay, time.monotonic(), False
                 self.speaker.prepare(v)
-            if self.transport:
+            if self.want != APP:  # from the menu
+                self._switch(APP)
+                self.agent.give_sound(self)
+            elif self.transport:
                 self._send_load()
+
+    def play_here(self, iid, start):
+        """Picked in the menu on the TV itself."""
+        with self.lock:
+            if self.over:
+                raise Refused("The connection has ended.")
+            self.unattended = 0
+            self.load(iid, 0 if start else None)
+
+    def video_over(self, why=None):
+        """Nothing plays any more: the menu comes back (or, where it wouldn't open, the TV's own picture)."""
+        with self.lock:
+            if self.over or not self.v:
+                return
+            if self.agent.no_menu:
+                return self.end(why)
+            self.save()
+            self.last = {"item": self.v["item"], "why": why}
+            if self.speaker:  # (free for other things meanwhile; the next video takes it again)
+                self.old_sounds.add(self.speaker.app_session)
+                self.speaker.end()
+                self.files.sounds = {}
+            self.speaker, self.hold, self.quiet, self.kick, self.note = None, False, False, False, None
+            self.v = None
+            self.files.hide()
+            self.touched = time.monotonic()
+            self._open_menu(why)
+
+    def _open_menu(self, notice=None):
+        self.phase, self.page_asked = "opening", 0.0
+        self.menu.opening(notice)
+        self._switch(MENU)
+
+    def _switch(self, app):
+        """Another app on the TV, in place of ours that is there now."""
+        if self.app_session:
+            self.stale.add(self.app_session)
+            if app == self.want and self.channel:  # (the same app again: the old one has to go first)
+                self._send(castv2.PLATFORM, castv2.NS_RECEIVER, type="STOP", sessionId=self.app_session)
+        self.want, self.launched, self.since = app, False, time.monotonic()
+        self.app_session = self.transport = self.media = self.load_id = None
+        if self.channel:
+            self._launch()
+
+    def _launch(self):
+        self.launched, self.launched_t = True, time.monotonic()
+        self.launch_id = self._send(castv2.PLATFORM, castv2.NS_RECEIVER, type="LAUNCH", appId=self.want)
 
     def position(self):
         p = self.pos + (time.monotonic() - self.pos_t if self.phase == "playing" else 0)
@@ -254,6 +363,21 @@ class Session(threading.Thread):
             state.save_progress(self.agent.user, self.v["item"], self.position(), self.v["duration"], DEVICE)
         except Exception as e:  # noqa: BLE001
             print("saving the place: %s" % e, file=sys.stderr, flush=True)
+
+    def report(self):
+        """What the app is told: the video that plays, or the menu, or how it ended."""
+        with self.lock:
+            out = {"available": True, "session": None, "menu": None}
+            if self.over:
+                out["ended"] = self.last
+            elif self.v:
+                out["session"] = self.status()
+            else:
+                out["menu"] = {"device": {"id": self.device["id"], "name": self.device["name"]}, "state": "open" if self.phase == "menu" else "opening",
+                               "volume": self.volume, "muted": self.muted}
+                if self.last:
+                    out["ended"] = self.last
+            return out
 
     def status(self):
         with self.lock:
@@ -364,6 +488,7 @@ class Session(threading.Thread):
     def _sound_back(self, why=None):
         k, self.speaker, self.hold = self.speaker, None, False
         if k:
+            self.old_sounds.add(k.app_session)
             k.end()
             self.files.sounds = {}
         self.note = why
@@ -419,6 +544,7 @@ class Session(threading.Thread):
             self.over, self.why = True, why
             if self.speaker:
                 self.speaker.end()
+            self.last = {"item": self.v["item"] if self.v else None, "why": why}
             if self.channel and self.app_session:
                 try:
                     self._send(castv2.PLATFORM, castv2.NS_RECEIVER, type="STOP", sessionId=self.app_session)
@@ -433,7 +559,7 @@ class Session(threading.Thread):
                 try:
                     channel = castv2.Channel(self.device["host"], self.device["port"])
                 except OSError:
-                    if not self.app_session:
+                    if not self.met:
                         self.end("%s doesn’t answer. Is it plugged in and on the home Wi-Fi?" % name)
                     elif time.monotonic() - lost > LOST_FOR:
                         self.end("Lost the connection to %s." % name)
@@ -443,7 +569,7 @@ class Session(threading.Thread):
                 try:
                     self._talk(channel)
                 except OSError:
-                    if not self.app_session:
+                    if not self.met:
                         self.end("%s dropped the connection." % name)
                     lost = time.monotonic()
                 finally:
@@ -454,16 +580,22 @@ class Session(threading.Thread):
             print("cast: %r" % e, file=sys.stderr, flush=True)
             self.end("Casting stopped: %s" % e)
         finally:
+            self.menu.close()
             self._see_off()
             self.agent.give_back_files(self)
             db.close()
 
     def _see_off(self):
-        see_off(self.device, self.launched, self.app_session)
+        def replaced():  # a new start on this same TV: what runs there is that one's, and pushed ours out
+            now = self.agent.session
+            return now is not self and now.device["id"] == self.device["id"]
+        see_off(self.device, self.launched, self.app_session, self.want, self.launched_t + LAUNCH_TAKES, replaced)
 
     def _talk(self, channel):
         with self.lock:
             self.channel = channel
+            if not self.app_session:
+                self.launched = False  # (asked for over the connection that broke: perhaps never heard)
             channel.send(castv2.PLATFORM, castv2.NS_CONNECTION, {"type": "CONNECT", "origin": {}})
             self._send(castv2.PLATFORM, castv2.NS_RECEIVER, type="GET_STATUS")
         heard = pinged = looked = time.monotonic()
@@ -486,7 +618,9 @@ class Session(threading.Thread):
                 channel.send(castv2.PLATFORM, castv2.NS_HEARTBEAT, {"type": "PING"})
             with self.lock:
                 if self.phase == "loading" and now - self.since > START_WITHIN:
-                    self.end("The video didn’t start on %s." % self.device["name"])
+                    self.video_over("The video didn’t start on %s." % self.device["name"])
+                elif not self.v:
+                    self._look_after_menu(now)
                 elif self.phase == "playing" and now - self.saved_t > SAVE_EVERY:
                     self.save()
                 if now - looked > (SYNC_EVERY if self.speaker else ASK_EVERY) and self.transport and self.media is not None:
@@ -497,6 +631,32 @@ class Session(threading.Thread):
                         k._media("GET_STATUS")
                     self._new_copy()
                 self._sync(now)
+
+    def _look_after_menu(self, now):
+        if self.phase == "opening":
+            if self.menu.seen:
+                self.phase, self.agent.no_menu = "menu", False
+            elif now - self.since > START_WITHIN:
+                self._no_menu("Catfin’s menu didn’t open on %s. What you pick here still plays there." % self.device["name"])
+            elif self.transport and now - self.page_asked > MENU_AGAIN:
+                self.page_asked = now
+                self._send(castv2.PLATFORM, castv2.NS_RECEIVER, type="GET_STATUS")  # (its answer leads to _show_page)
+        elif now - self.touched > MENU_FOR:
+            self.end()
+        elif now - self.menu.seen > MENU_SILENT:
+            self._open_menu()
+
+    def _no_menu(self, why):
+        self.agent.no_menu = True  # (videos then end on the TV's own picture, until the menu is asked for again)
+        self.end(why)
+
+    def _show_page(self, app):
+        """Sends DashCast to our page, once it listens. `force`: the page itself, not in a frame (which couldn't show a
+        plain http address)."""
+        if any(n.get("name") == NS_MENU for n in app.get("namespaces") or []):
+            self.page_asked = time.monotonic()
+            self._send(self.transport, NS_MENU, url="http://%s:%d%s/" % (self.channel.local_ip, self.files.server_address[1], self.menu.at),
+                       force=True, reload=False, reload_time=0)
 
     def _new_copy(self):
         """The server made this file again (another soundtrack): carry on with the new copy, at the same second."""
@@ -514,23 +674,25 @@ class Session(threading.Thread):
         kind = m.get("type")
         if ns == castv2.NS_RECEIVER and kind == "RECEIVER_STATUS":
             self._hear_device(m.get("status") or {})
-        elif ns == castv2.NS_RECEIVER and kind == "LAUNCH_ERROR":
-            self.end("%s couldn’t start its player (%s)." % (self.device["name"], m.get("reason") or "no reason given"))
+        elif ns == castv2.NS_RECEIVER and kind == "LAUNCH_ERROR" and m.get("requestId") in (None, 0, self.launch_id):
+            (self.end if self.v else self._no_menu)("%s couldn’t start its player (%s)." % (self.device["name"], m.get("reason") or "no reason given"))
         elif ns == castv2.NS_CONNECTION and kind == "CLOSE":
             if src == self.transport:  # its player is gone: ask the device what is running now
                 self.transport = None
-                self._send(castv2.PLATFORM, castv2.NS_RECEIVER, type="GET_STATUS")
-        elif ns == castv2.NS_MEDIA and src == self.transport:
+                if self.v or not self.menu.seen:  # (DashCast says goodbye when it leaves for our page: that's all right)
+                    self._send(castv2.PLATFORM, castv2.NS_RECEIVER, type="GET_STATUS")
+        elif ns == castv2.NS_MEDIA and src == self.transport and self.v:
             if kind == "MEDIA_STATUS":
                 if not m.get("status") and self.media is not None:
-                    self.end()  # nothing loaded any more
+                    return self.video_over()  # nothing loaded any more
                 if 0 < (m.get("requestId") or 0) < self.moved:
                     return  # (said before it heard the last play, pause or jump)
                 for st in m.get("status") or []:
-                    self._hear_media(st)
+                    if self.v:
+                        self._hear_media(st)
             elif kind == "LOAD_FAILED" and m.get("requestId") == self.load_id:
                 print("the Chromecast refused: %s" % json.dumps(m)[:500], file=sys.stderr, flush=True)
-                self.end("%s can’t play this video." % self.device["name"])
+                self.video_over("%s can’t play this video." % self.device["name"])
 
     def _hear_device(self, status):
         vol = status.get("volume") or {}
@@ -539,21 +701,33 @@ class Session(threading.Thread):
         elif vol.get("level") is not None:
             self.volume = float(vol["level"])
         self.muted = bool(vol.get("muted", self.muted))
-        app = next((a for a in status.get("applications") or [] if a.get("appId") == APP and self.app_session in (None, a.get("sessionId"))), None)
+        apps = status.get("applications") or []
+        app = next((a for a in apps if a.get("appId") == self.want and self.app_session in (None, a.get("sessionId")) and a.get("sessionId") not in self.stale), None)
+        if not self.launched and self.want == MENU and app:  # an older one, which has long left for some page and can't be told anything
+            self.stale.add(app["sessionId"])
+            app = None
         if app and app.get("transportId"):
+            self.met = self.launched = True
             if self.transport != app["transportId"]:
                 self.app_session, self.transport = app["sessionId"], app["transportId"]
                 self.channel.send(self.transport, castv2.NS_CONNECTION, {"type": "CONNECT", "origin": {}})
-                if self.load_id is None:
+                if not self.v:
+                    pass
+                elif self.load_id is None:
                     self._send_load()
                 else:  # back after a dropped connection: the video kept playing
                     self._send(self.transport, castv2.NS_MEDIA, type="GET_STATUS")
+            if not self.v and not self.menu.seen:
+                self._show_page(app)
         elif self.app_session:
             self.app_session, self.launched = None, False  # (not ours to stop any more)
-            self.end("Something else was started on %s." % self.device["name"] if status.get("applications") else None)
+            other = any(not a.get("isIdleScreen") for a in apps)
+            self.end("Something else was started on %s." % self.device["name"] if other and self.v else None)
         elif not self.launched:
-            self.launched = True
-            self._send(castv2.PLATFORM, castv2.NS_RECEIVER, type="LAUNCH", appId=APP)
+            for a in apps:
+                if a.get("appId") == self.want and a.get("sessionId") in self.stale:  # (its STOP was lost)
+                    self._send(castv2.PLATFORM, castv2.NS_RECEIVER, type="STOP", sessionId=a["sessionId"])
+            self._launch()
 
     def _hear_media(self, st):
         url = (st.get("media") or {}).get("contentId")
@@ -573,9 +747,9 @@ class Session(threading.Thread):
             if why == "FINISHED":
                 return self._finished()
             if why == "ERROR":
-                return self.end("%s stopped: it couldn’t go on with this video." % self.device["name"])
+                return self.video_over("%s stopped: it couldn’t go on with this video." % self.device["name"])
             if why:
-                return self.end()  # stopped from somewhere else (the Google Home app, a remote)
+                return self.video_over()  # stopped from somewhere else (the Google Home app, a remote)
             return
         if st.get("currentTime") is not None:
             self.pos, self.pos_t = float(st["currentTime"]), now
@@ -596,7 +770,7 @@ class Session(threading.Thread):
         self.started = True
         nxt = self.v["next"]
         if not nxt:
-            return self.end()
+            return self.video_over()
         # nobody has touched it for some episodes: the next one waits for a press on play, as the player asks
         most = state.still_watching()
         wait = 0 < most <= self.unattended
@@ -604,7 +778,7 @@ class Session(threading.Thread):
         try:
             self.load(nxt, paused=wait)
         except Refused as e:
-            self.end("The next episode can’t follow: %s" % e)
+            self.video_over("The next episode can’t follow: %s" % e)
 
 
 # ---------- the sound on a speaker (a Nest): the TV shows the picture without sound, the speaker plays the sound alone
@@ -698,6 +872,8 @@ class Speaker(threading.Thread):
                 self.make(self.s.agent.data, source(self.s.agent.data, self.s.agent.user, nxt, self.s.device["model"]), True)
             except Exception:  # noqa: BLE001 - made when it comes, then
                 pass
+            finally:
+                db.close()
 
     def ready(self):
         return self.media is not None and self.phase in ("paused", "playing", "buffering")
@@ -871,7 +1047,8 @@ class Speaker(threading.Thread):
             if vol.get("level") is not None:
                 self.volume = float(vol["level"])
             self.muted = bool(vol.get("muted", self.muted))
-            app = next((a for a in st.get("applications") or [] if a.get("appId") == APP and self.app_session in (None, a.get("sessionId"))), None)
+            app = next((a for a in st.get("applications") or [] if a.get("appId") == APP and self.app_session in (None, a.get("sessionId"))
+                        and a.get("sessionId") not in self.s.old_sounds), None)
             if app and app.get("transportId"):
                 if self.transport != app["transportId"]:
                     self.app_session, self.transport = app["sessionId"], app["transportId"]
@@ -922,27 +1099,35 @@ class Speaker(threading.Thread):
         self.phase = {"PLAYING": "playing", "PAUSED": "paused"}.get(player, "buffering")
 
 
-def see_off(device, launched, app_session):
-    """Makes sure a device has really stopped Catfin's player. A Chromecast can throw away a STOP whose connection closes
-    right behind it, and then plays on with nobody in charge; so this asks again, on a connection of its own, until it is gone."""
+def see_off(device, launched, app_session, app_id=APP, until=0.0, replaced=lambda: False):
+    """Makes sure a device has really stopped Catfin's player (or menu). A Chromecast can throw away a STOP whose connection closes
+    right behind it, and then plays on with nobody in charge; so this asks again, on a connection of its own, until it is gone.
+    `until`: an app asked for a moment ago may still appear before that time, and is then stopped too."""
     for _ in range(4):
-        if not launched:
+        if not launched or replaced():
             return  # never started, or something else runs there by now
         try:
             channel = castv2.Channel(device["host"], device["port"])
             try:
                 channel.send(castv2.PLATFORM, castv2.NS_CONNECTION, {"type": "CONNECT", "origin": {}})
                 channel.send(castv2.PLATFORM, castv2.NS_RECEIVER, {"type": "GET_STATUS", "requestId": 1})
-                end = time.monotonic() + 4
+                end = max(time.monotonic() + 4, until + 1)
                 while time.monotonic() < end:
-                    for _src, _dest, ns, m in channel.poll(0.3):
+                    heard = channel.poll(0.3)
+                    if replaced():
+                        return
+                    if not heard and not app_session:
+                        channel.send(castv2.PLATFORM, castv2.NS_RECEIVER, {"type": "GET_STATUS", "requestId": 1})
+                    for _src, _dest, ns, m in heard:
                         if ns != castv2.NS_RECEIVER or m.get("type") != "RECEIVER_STATUS":
                             continue
                         app = next((a for a in (m.get("status") or {}).get("applications") or []
-                                    if a.get("appId") == APP and app_session in (None, a.get("sessionId"))), None)
-                        if not app:
+                                    if a.get("appId") == app_id and app_session in (None, a.get("sessionId"))), None)
+                        if not app and (app_session or time.monotonic() > until):
                             return
-                        channel.send(castv2.PLATFORM, castv2.NS_RECEIVER, {"type": "STOP", "sessionId": app["sessionId"], "requestId": 2})
+                        if app:
+                            app_session = app["sessionId"]
+                            channel.send(castv2.PLATFORM, castv2.NS_RECEIVER, {"type": "STOP", "sessionId": app_session, "requestId": 2})
             finally:
                 channel.close()
         except OSError:
@@ -956,6 +1141,7 @@ class Agent:
         self.data, self.user, self.port = data, user, port
         self.session, self.lock = None, threading.Lock()
         self.files, self.files_lock = None, threading.Lock()
+        self.no_menu = False  # the menu didn't open the last time
 
     def take_files(self, session, host):
         """The address the Chromecast reads from, for this session from now on. A session that is still winding down
@@ -967,7 +1153,7 @@ class Agent:
                 threading.Thread(target=f.serve_forever, daemon=True, name="cast-files").start()
             else:
                 f.hang_up()  # (what the last device kept open is not for this one)
-            f.owner, f.shown, f.sounds = session, {"host": host, "files": {}}, {}
+            f.owner, f.menu, f.shown, f.sounds = session, session.menu, {"host": host, "files": {}}, {}
             return f
 
     def give_back_files(self, session):
@@ -996,27 +1182,47 @@ class Agent:
         return [{"id": d["id"], "name": d["name"], "model": d["model"]} for d in found]
 
     def status(self):
+        return self.session.report() if self.session else {"available": True, "session": None, "menu": None}
+
+    def running(self, q):
+        """The session on the Chromecast that is meant (none named: whichever there is)."""
         s = self.session
-        if s and s.over:
-            return {"available": True, "session": None, "ended": {"item": s.v["item"], "why": s.why}}
-        return {"available": True, "session": s.status() if s else None}
+        return s if s and not s.over and q.get("device") in (None, s.device["id"]) else None
 
     def start(self, q):
+        """A video there, or (no item) the menu."""
         iid, position = q.get("item"), q.get("position")
-        s = self.session
-        if s and not s.over and q.get("device") in (None, s.device["id"]):
-            return s.load(iid, position)
+        s = self.running(q)
+        if s:
+            s.touched = time.monotonic()
+            if iid:  # (or something plays already: the menu comes after it)
+                s.load(iid, position)
+                s.menu.place = None  # (that is for what was picked on the TV itself)
+            return
         device = next((d for d in self.remembered() if d["id"] == q.get("device")), None)
         if not device:
             raise Refused("That Chromecast isn’t there any more.")
+        s = self.session
         if s and not s.over:
             s.end()  # (another device, or another phone: the last one stops, the new one takes over)
-        self.session = Session(self, device, iid, position)
-        self.session.start()
-        sound = self.sound_for(device["id"])
+        if not iid:
+            self.no_menu = False
+        new = Session(self, device, iid, position)
+        if s:  # (its apps may be there for another moment: not to be taken for the new ones)
+            if s.device["id"] == device["id"]:
+                new.stale.add(s.app_session)
+            new.old_sounds |= s.old_sounds | {s.speaker and s.speaker.app_session}
+        self.session = new
+        new.start()
+        if iid:
+            self.give_sound(self.session)
+
+    def give_sound(self, s):
+        """A video starts: this TV's sound goes to the speaker that was chosen for it before, if any."""
+        sound = self.sound_for(s.device["id"])
         spk = next((d for d in self.remembered() if d["id"] == sound.get("id")), None)
-        if spk:  # this TV's sound goes to that speaker, as chosen before
-            self.session.set_sound(spk, (sound.get("delays") or {}).get(spk["id"], 0))
+        if spk:
+            s.set_sound(spk, (sound.get("delays") or {}).get(spk["id"], 0))
 
     def sound_for(self, tv):
         """{"id": the speaker that plays this TV's sound, or None; "delay": seconds, kept for the pair}"""
@@ -1050,6 +1256,18 @@ class Agent:
         s.set_sound(spk, (self.sound_for(tv).get("delays") or {}).get(want, 0) if want else 0)
         self.keep_sound(tv, id=want if spk else None)
 
+    def key(self, q):
+        """Buttons of the remote, for the menu ("down down ok"). Where it is closed, the first one opens it again."""
+        keys = str(q.get("key") or "").split()
+        if not keys or len(keys) > tvmenu.KEEP or any(k not in tvmenu.KEYS for k in keys):
+            raise ValueError("key")
+        s = self.running(q)
+        if not s:
+            return self.start({"device": q.get("device")})
+        s.touched = time.monotonic()
+        if not s.v:
+            s.menu.press(keys)
+
     def handle(self, q):
         """One question from the web service; always an answer, with an "error" in words when it can't be done."""
         do = q.get("do")
@@ -1058,13 +1276,20 @@ class Agent:
                 return {"devices": self.devices()}
             with self.lock:
                 s = self.session
-                if do == "load":
+                if do == "load" and q.get("item"):
                     self.start(q)
+                elif do == "menu":
+                    self.start({"device": q.get("device")})
+                elif do == "key":
+                    self.key(q)
+                elif do == "close":  # disconnected: the TV goes back to its own picture
+                    if self.running(q):
+                        s.end()
                 elif do != "status":
-                    if not s or s.over:
+                    if not s or s.over or not s.v and do != "volume":
                         raise Refused("Nothing is playing on a Chromecast.")
-                    s.unattended = 0
-                    {"play": s.play, "pause": s.pause, "next": s.next, "stop": s.end, "seek": lambda: s.seek(q.get("position")),
+                    s.unattended, s.touched = 0, time.monotonic()
+                    {"play": s.play, "pause": s.pause, "next": s.next, "stop": s.video_over, "seek": lambda: s.seek(q.get("position")),
                      "volume": lambda: s.set_volume(q.get("level"), q.get("muted")), "subs": lambda: s.set_subs(q.get("lang")), "sound": lambda: self.sound(s, q)}[do]()
             return self.status()
         except Refused as e:

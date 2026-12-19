@@ -8,6 +8,7 @@ import ssl
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -163,12 +164,18 @@ class Casting(Setting, unittest.TestCase):
         self.ask("play")
         self.assertTrue(wait(lambda: self.tv.state == "PLAYING"))
         self.ask("stop")
-        self.assertTrue(wait(lambda: self.tv.app is None))  # the TV goes back to its own picture
+        self.assertTrue(wait(lambda: self.tv.page))  # the TV goes back to the menu
+        self.assertIsNone(self.agent.handle({"do": "status"})["session"])
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(video, timeout=2)  # the video's address is gone
+        e.exception.close()
+        self.ask("close")
+        self.assertTrue(wait(lambda: self.tv.app is None))  # and then to its own picture
         self.assertIsNone(self.agent.handle({"do": "status"})["session"])
         self.assertIn("error", self.agent.handle({"do": "pause"}))
         self.agent.session.join(5)
         with self.assertRaises(OSError):
-            urllib.request.urlopen(video, timeout=2)  # the address is gone with it
+            urllib.request.urlopen(video, timeout=2)  # nothing answers there any more
 
     def test_a_tv_whose_sound_cannot_be_changed(self):
         self.tv.volume = {"level": 1.0, "muted": False, "controlType": "fixed"}
@@ -246,12 +253,12 @@ class Casting(Setting, unittest.TestCase):
     def test_a_stop_that_got_lost_is_sent_again(self):
         self.start()
         self.tv.deaf = 1
-        self.ask("stop")
+        self.ask("close")
         self.assertTrue(wait(lambda: self.tv.app is None))
         self.agent.session.join(5)
         self.start(position=20)  # and a lost connection at that moment changes nothing either
         self.tv.drop()
-        self.ask("stop")
+        self.ask("close")
         self.assertTrue(wait(lambda: self.tv.app is None))
 
     def test_kept_connections_end_with_the_session(self):
@@ -261,7 +268,7 @@ class Casting(Setting, unittest.TestCase):
         self.addCleanup(kept.close)
         kept.request("GET", at.path, headers={"Range": "bytes=0-9"})
         self.assertEqual(kept.getresponse().read(), b"v" * 10)
-        self.ask("stop")
+        self.ask("close")
         self.agent.session.join(8)
         self.assertEqual(kept.sock.recv(1), b"")  # hung up, so the next video is asked for on a new one
 
@@ -300,6 +307,209 @@ class Casting(Setting, unittest.TestCase):
         self.ask("load", item=self.iid(1), device="tv")
         self.assertTrue(wait(lambda: not self.agent.handle({"do": "status"})["session"], 15))
         self.assertIn("doesn’t answer", self.agent.handle({"do": "status"})["ended"]["why"])
+
+
+class Menu(Setting, unittest.TestCase):
+    """Connected, with nothing playing: the TV shows Catfin's own page and the app is its remote control."""
+
+    def status(self):
+        return self.agent.handle({"do": "status"})
+
+    def open(self):
+        self.ask("menu", device="tv")
+        self.assertTrue(wait(lambda: (self.status()["menu"] or {}).get("state") == "open"), self.status())
+
+    def get(self, path, body=None):
+        q = urllib.request.Request(self.tv.page + path, data=None if body is None else json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(q, timeout=5) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read()
+
+    def test_opens_and_hears_the_remote(self):
+        self.open()
+        self.assertEqual(self.status()["menu"], {"device": {"id": "tv", "name": "Living Room"}, "state": "open", "volume": 0.5, "muted": False})
+        self.ask("key", key="down")
+        self.ask("key", key="right right ok", device="tv")
+        self.assertTrue(wait(lambda: self.tv.pressed == ["down", "right", "right", "ok"]), self.tv.pressed)
+        self.ask("volume", level=0.3)
+        self.assertTrue(wait(lambda: self.tv.volume["level"] == 0.3))
+        self.assertEqual((self.tv.pages, self.tv.apps_started), (1, 1))
+        for bad in ("sideways", "", None, "ok " * 200):
+            self.assertIn("error", self.agent.handle({"do": "key", "key": bad}))
+        self.ask("close")
+        self.assertTrue(wait(lambda: self.tv.app is None))
+        self.assertEqual((self.status()["menu"], self.status()["ended"]["why"]), (None, None))
+
+    def test_what_the_page_can_ask_for(self):
+        self.open()
+        for path, has in (("", b"tv.js"), ("tv.js", b"keys?after"), ("tv.css", b"{"), ("icons.js", b"icon"), ("icon.png", b"PNG")):
+            code, body = self.get(path)
+            self.assertEqual((code, has in body), (200, True), path)
+        home = json.loads(self.get("home")[1])
+        self.assertEqual([x["title"] for x in home["shows"]], ["Harbour Lights"])
+        show = json.loads(self.get("show/" + "a" * 16)[1])
+        self.assertEqual([e["id"] for e in show["seasons"][0]["episodes"]], [self.iid(n) for n in (1, 2, 3)])
+        self.assertEqual(json.loads(self.get("item/" + self.iid(1))[1])["show"]["title"], "Harbour Lights")
+        for bad in ("show/" + "f" * 16, "../catfin.db", "art/../../catfin.db", "art/" + "a" * 16 + "/poster.jpg", "cast.js", "api/settings"):
+            self.assertEqual(self.get(bad)[0], 404, bad)
+        for path, body, code in (("play", {"item": "f" * 16}, 404), ("ready", {"item": "a" * 16}, 404), ("play", {"item": 5}, 404), ("play", {"item": self.iid(3)}, 409), ("delete", {"item": self.iid(1)}, 404)):
+            self.assertEqual(self.get(path, body)[0], code, body)
+        page = self.tv.page
+        self.agent.session.files.shown["host"] = "10.1.1.1"  # another device on the network asks
+        self.assertEqual((self.get("")[0], self.get("play", {"item": self.iid(1)})[0]), (404, 404))
+        self.agent.session.files.shown["host"] = "127.0.0.1"
+        self.assertIsNone(self.status()["session"])
+        self.assertEqual(self.get("")[0], 200)
+        self.ask("close")
+        self.agent.session.join(8)
+        with self.assertRaises(OSError):
+            urllib.request.urlopen(page, timeout=2)
+
+    def test_picked_on_the_tv_then_back_to_where_it_was(self):
+        self.open()
+        page, place = self.tv.page, [{"kind": "home", "id": None}, {"kind": "show", "id": "a" * 16}]
+        self.assertEqual(self.get("play", {"item": self.iid(2), "start": False, "place": place})[0], 200)
+        self.assertTrue(wait(lambda: self.status()["session"] and self.ask("status")["state"] == "playing"))
+        self.assertEqual(self.ask("status")["item"], self.iid(2))
+        self.assertIsNone(self.status()["menu"])
+        with mock.patch.object(FakeChromecast, "_show", lambda s, url, session: None):  # (this test is the page now)
+            with self.tv.lock:
+                self.tv._at(599.9, "PLAYING")  # the third is in a format this one can't play: the menu comes back and says so
+            self.assertTrue(wait(lambda: self.tv.page))
+            self.assertEqual(self.tv.page, page)
+            self.assertEqual(self.status()["ended"]["item"], self.iid(2))
+            self.get("")
+            home = json.loads(self.get("home")[1])
+            self.assertEqual(home["place"], place)
+            self.assertIn("hevc", home["notice"])
+            self.assertIsNone(json.loads(self.get("home")[1])["notice"])  # said once
+        self.assertEqual(self.place(2)["watched"], 1)
+        self.assertTrue(wait(lambda: self.status()["menu"]["state"] == "open"))
+
+    def test_picked_in_the_app_while_the_menu_is_open(self):
+        self.open()
+        self.start(1, position=30)
+        self.assertEqual(self.tv.app["appId"], catfin_cast.APP)
+        self.ask("menu", device="tv")  # (pressing the remote's button meanwhile stops nothing)
+        self.ask("key", key="ok")
+        self.assertEqual(self.ask("status")["state"], "playing")
+        self.tv.drop()  # and the way back works over a new connection too
+        self.assertTrue(wait(lambda: self.tv.conns and self.agent.session.transport))
+        self.ask("stop")
+        self.assertTrue(wait(lambda: self.status()["menu"]["state"] == "open"))
+        self.assertGreaterEqual(self.place(1)["position"], 30)
+
+    def test_the_stale_page_of_an_evening_before(self):
+        with self.tv.lock:
+            self.tv.app = {"appId": catfin_cast.MENU, "sessionId": "old", "transportId": "old", "displayName": "DashCast"}
+            self.tv.page = "http://10.0.0.1/"
+        self.open()
+        self.assertEqual((self.tv.heard.count("STOP"), self.tv.apps_started), (1, 1))
+
+    def test_a_page_gone_quiet_is_opened_anew(self):
+        self.open()
+        self.agent.session.menu.seen -= 1000
+        self.assertTrue(wait(lambda: self.tv.pages == 2))
+        self.assertTrue(wait(lambda: self.status()["menu"]["state"] == "open"))
+        self.ask("key", key="up")
+        self.assertTrue(wait(lambda: self.tv.pressed == ["up"]))
+
+    def test_closes_when_nobody_touches_it_and_a_button_opens_it_again(self):
+        self.open()
+        self.agent.session.touched -= catfin_cast.MENU_FOR + 1
+        self.assertTrue(wait(lambda: self.tv.app is None))
+        self.assertIsNone(self.status()["menu"])
+        self.assertIn("error", self.agent.handle({"do": "key", "key": "ok"}))  # (from a page that doesn't say which TV)
+        self.ask("key", key="ok", device="tv")
+        self.assertTrue(wait(lambda: self.status()["menu"]["state"] == "open"))
+        self.assertEqual(self.tv.pressed, [])  # that press only opened it
+
+    def test_where_the_menu_will_not_open_videos_still_play(self):
+        self.tv.shows_pages = False
+        with mock.patch.object(catfin_cast, "START_WITHIN", 1):
+            self.ask("menu", device="tv")
+            self.assertTrue(wait(lambda: not self.status()["menu"]))
+        self.assertIn("didn’t open", self.status()["ended"]["why"])
+        self.start()
+        self.ask("stop")  # and end on the TV's own picture, instead of trying the menu each time
+        self.assertTrue(wait(lambda: self.tv.app is None))
+        self.assertIsNone(self.status()["menu"])
+        self.tv.shows_pages = True
+        self.agent.session.join(5)
+        self.open()  # asked for again: tried again
+
+    def test_another_tv_takes_the_menu_over_at_once(self):
+        other = FakeChromecast()
+        self.addCleanup(other.server.close)
+        db.set_meta("cast_devices", json.dumps(json.loads(db.get_meta("cast_devices")) + [{"id": "tv2", "name": "Bedroom", "model": "Chromecast", "host": "127.0.0.1", "port": other.port}]))
+        self.open()
+        real = catfin_cast.see_off
+        with mock.patch.object(catfin_cast, "see_off", lambda *a: (time.sleep(3), real(*a))):  # the first is slow to wind down
+            self.ask("menu", device="tv2")
+            self.assertTrue(wait(lambda: (self.status()["menu"] or {}).get("state") == "open", 3), self.status())
+            self.assertEqual(self.status()["menu"]["device"]["name"], "Bedroom")
+            self.ask("key", key="down", device="tv2")
+            self.assertTrue(wait(lambda: other.pressed == ["down"]))
+            self.assertTrue(wait(lambda: self.tv.app is None, 10))
+        self.ask("key", key="ok", device="tv")  # and the first phone's remote takes it back
+        self.assertTrue(wait(lambda: self.status()["menu"]["device"]["id"] == "tv" and self.status()["menu"]["state"] == "open" and other.app is None, 10))
+
+    def test_connected_again_straight_after_disconnecting(self):
+        self.open()
+        for n in range(3):
+            old = self.agent.session
+            self.tv.deaf = n % 2  # (its STOP may get lost too)
+            self.ask("close")
+            self.open()
+            old.join(12)
+            time.sleep(0.3)
+            self.assertEqual(self.status()["menu"]["state"], "open")  # the old one, winding down, did not close the new one's
+            self.assertEqual(self.tv.app["sessionId"], self.agent.session.app_session)
+
+    def test_disconnected_while_the_menu_is_on_its_way(self):
+        self.tv.launch_takes = 1.5
+        self.ask("menu", device="tv")
+        self.assertTrue(wait(lambda: "LAUNCH" in self.tv.heard))
+        self.ask("close")
+        self.agent.session.join(12)
+        self.assertEqual((self.tv.apps_started, self.tv.app), (1, None))  # it did appear, and was sent away
+
+    def test_a_page_that_never_gets_going(self):
+        with mock.patch.object(FakeChromecast, "_show", lambda s, url, session: urllib.request.urlopen(url, timeout=5).close()), \
+                mock.patch.object(catfin_cast, "START_WITHIN", 1):  # it loads, but its script doesn't run
+            self.ask("menu", device="tv")
+            self.assertTrue(wait(lambda: not self.status()["menu"]))
+        self.assertIn("didn’t open", self.status()["ended"]["why"])
+
+    def test_an_old_error_says_nothing_about_the_new_video(self):
+        self.open()
+        self.start()
+        s = self.agent.session
+        with s.lock:
+            s._hear("receiver-0", castv2.NS_RECEIVER, {"type": "LAUNCH_ERROR", "requestId": s.launch_id - 1, "reason": "CANCELLED"})
+        self.assertEqual(self.ask("status")["state"], "playing")
+
+    def test_a_tv_that_stops_reading_holds_up_nothing(self):
+        self.open()
+        m, stuck, go = self.agent.session.menu, threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+        with mock.patch.object(m, "json", lambda *a: (stuck.set(), go.wait(8))):
+            threading.Thread(target=m.answer, args=(mock.Mock(path=m.at + "/home"),), daemon=True).start()
+            self.assertTrue(stuck.wait(5))
+            t = time.monotonic()
+            self.ask("key", key="up")
+            self.assertLess(time.monotonic() - t, 1)
+            go.set()
+
+    def test_something_else_on_the_tv(self):
+        self.open()
+        self.tv.other_app()
+        self.assertTrue(wait(lambda: not self.status()["menu"]))
+        self.agent.session.join(5)
+        self.assertEqual(self.tv.app["appId"], "OTHER")
 
 
 class SoundOnASpeaker(Setting, unittest.TestCase):
@@ -381,7 +591,7 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         self.together(position=0)
         self.ask("sound", delay=250)  # the speaker is heard a quarter second later than the TV shows
         self.assertTrue(wait(lambda: abs(self.nest.position() - self.tv.position() - 0.25) < 0.1, 8))
-        self.ask("stop")
+        self.ask("close")
         self.agent.session.join(5)
         self.together(2, position=0)  # the next evening: the same speaker, the same delay, without asking
         self.assertEqual(self.ask("status")["sound"]["delay"], 250)
@@ -397,6 +607,18 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         self.assertTrue(self.tv.stream["muted"])
         self.assertLess(abs(self.apart()), 0.15)
         self.assertIn(self.iid(2), self.made)
+
+    def test_the_menu_lets_the_speaker_go_and_the_next_video_takes_it_again(self):
+        self.together(position=0)
+        self.ask("stop")
+        self.assertTrue(wait(lambda: self.tv.page and self.nest.app is None))
+        self.ask("volume", level=0.4)  # in the menu the buttons are for the TV
+        self.assertTrue(wait(lambda: self.tv.volume["level"] == 0.4))
+        self.assertTrue(wait(lambda: self.agent.handle({"do": "status"})["menu"]["state"] == "open"))
+        self.agent.session.play_here(self.iid(2), True)  # picked on the TV
+        self.assertTrue(wait(lambda: self.tv.state == "PLAYING" and self.nest.state == "PLAYING", 10))
+        self.assertTrue(self.tv.stream["muted"])
+        self.assertLess(abs(self.apart()), 0.15)
 
     def test_a_speaker_that_goes_away_gives_the_sound_back(self):
         self.together(position=0)

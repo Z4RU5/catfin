@@ -25,6 +25,9 @@ Android there is also a small app around it, which your own server hands out. No
   middle of something). From then on the player is a remote: pause, seek, skip intro, subtitles, soundtrack, another episode and
   the TV's volume (in the Android app also with the phone's own volume buttons). The server does the casting, so the phone may be locked or away; the place is saved, the next
   episode follows by itself, and "Carry on here" brings it back to the phone. It works from any browser.
+- **Catfin on the TV itself.** Connected with nothing playing, the TV shows Catfin's own menu: what you are watching, series,
+  movies, seasons and episodes. The phone is its remote: arrows (hold one to keep going), OK, Back, Play, Home and the volume. When a video ends
+  or is stopped, the menu comes back where you left it. You can still pick things on the phone instead.
 - **A thin line under each episode's picture** shows how far you are; grey means watched.
 - **Soundtrack and subtitles per show.** Defaults in Settings (for example English, no subtitles); what you pick in
   the player is kept for the whole show, falling back to the defaults on an episode that lacks that language.
@@ -71,7 +74,10 @@ Android there is also a small app around it, which your own server hands out. No
   is the one part that touches the home network. It finds the Chromecasts (mDNS), steers them in their own protocol
   (`server/castv2.py`) and, only while something is cast, serves that one video on port 8197: to that Chromecast's
   address alone, under a long random path that is new for every video. The web service talks to it through a Unix
-  socket. `setup.sh` limits it to the server's own home network.
+  socket. `setup.sh` limits it to the server's own home network. The menu on the TV (`server/tvmenu.py`, `web/tv.*`) is a
+  page on that same port, under a random path of its own. It is opened with [DashCast](https://github.com/madmod/dashcast),
+  a public receiver app that only goes to the address it is given, so nothing has to be registered with Google; the
+  videos play in Google's own player. The page can list the collection, get something ready and start it, no more.
 - **Who may connect:** `tailscale serve` is the one way in. Every request must carry `Tailscale-User-Login` equal to
   the owner's login, **and** the connecting socket must belong to root (tailscaled), checked in `/proc/net/tcp`, so a
   program on the server cannot fake the header. Anything else gets 403. Writes also need a same-origin request with a
