@@ -275,7 +275,8 @@ class Session(threading.Thread):
         self.files = None
         self.speaker, self.delay, self.hold, self.quiet, self.note, self.kick = None, 0.0, False, False, None, False
         self.measuring, self.back = False, None
-        self.tune_only, self.tune_since = False, 0.0  # tune_only: started for tuning alone, so it ends with it
+        self.tune_only, self.tune_since, self.both_since = False, 0.0, 0
+        self.sound_waits = 0  # when the TV was let go while the speaker waits for it to really play  # tune_only: started for tuning alone, so it ends with it
         self.still, self.go_t, self.paused_by_hand = False, 0.0, False  # still: the phone is listening (no corrections)
         self.heard = []  # how far apart the speaker said it was from where it should be, while the phone listened (s)
         self.moved = 0
@@ -294,6 +295,7 @@ class Session(threading.Thread):
         with self.lock:
             self.save()
             self.v, self.phase, self.media, self.started, self.last = v, "loading", None, False, None
+            self.sound_waits = 0
             self.start_at = resume_at(v) if position is None else max(0.0, float(position))
             self.pos, self.pos_t = self.start_at, time.monotonic()
             self.autoplay, self.load_id, self.since = not paused, None, time.monotonic()
@@ -596,17 +598,19 @@ class Session(threading.Thread):
         if not k:
             return
         if self.hold:
-            if self.phase == "paused" and k.ready() and k.phase == "paused":
+            both = self.phase == "paused" and k.ready() and k.phase == "paused"
+            self.both_since = (self.both_since or now) if both else 0
+            if both and now - self.both_since >= READY_FOR:  # (a moment more for the TV to fill its buffer: it stalled right after the start)
                 self.hold = False  # both are at the same second, waiting: off together
                 self._quieten(True)
                 if abs(k.position() - self.target()) > CLOSE_ENOUGH:
                     k.seek(self.target())
+                # The TV first: it buffers for another half second or so after PLAY (seen every time on a real one), so the
+                # speaker is let go only once the TV says it plays (_hear_media), or both would start that much apart.
                 self._media("PLAY")
-                self.phase, self.pos_t = "playing", now  # (as good as sure; its own word follows)
-                self.go_t, self.paused_by_hand = now, False
-                k.play()
-                k.settle_until = now + SETTLE
-                print("picture and sound off together at %.1f s (delay %d ms)" % (self.pos, self.delay * 1000), flush=True)
+                self.phase, self.pos_t = "buffering", now
+                self.go_t, self.paused_by_hand, self.sound_waits = now, False, now
+                print("picture off at %.1f s; the sound follows once it plays (delay %d ms)" % (self.pos, self.delay * 1000), flush=True)
             elif now - self.hold_since > SOUND_WITHIN:
                 k.end("%s took too long, so the sound stays on the TV." % k.device["name"])
             return
@@ -842,6 +846,12 @@ class Session(threading.Thread):
             self.pos, self.pos_t = float(st["currentTime"]), now
             self.answers += 1
         self.phase = {"PLAYING": "playing", "PAUSED": "paused"}.get(player, "buffering")
+        k = self.speaker
+        if self.sound_waits and k and self.phase == "playing":  # the picture really moves now: the sound goes with it
+            self.sound_waits = 0
+            k.play()
+            k.settle_until = now + SETTLE
+            print("picture and sound off together at %.1f s, the TV %d ms after its PLAY (delay %d ms)" % (self.pos, (now - self.go_t) * 1000, self.delay * 1000), flush=True)
         if self.speaker and before == "playing" and self.phase == "buffering":
             print("the TV stalled at %.1f s" % self.pos, flush=True)
         if self.phase in ("playing", "paused") and not self.started:
@@ -887,6 +897,7 @@ USE_SPEED = False    # a Nest Mini moved further off with every change of speed 
 JUMP_OVER = 0.15     # without speed changes: seconds apart before a jump is worth its moment of silence
 JUMP_NOW = 2.0       # seconds apart that are jumped at once (a seek, a stall)
 SETTLE = 2.5         # seconds after a correction before the next look counts
+READY_FOR = 1.5      # seconds both must have waited, paused, before they start together
 GO_WITHIN = 10       # seconds after a start together in which a TV that stays paused is told to play again
 MOVES = ("PLAY", "PAUSE", "SEEK", "SET_PLAYBACK_RATE", "LOAD")
 
@@ -1081,10 +1092,13 @@ class Speaker(threading.Thread):
         if s.tuning():  # tuning by ear: nothing is moved underneath; if one stalled, both start again together, as at first
             if self.phase != "playing" and now >= self.settle_until + 3:
                 self.rejoined = [t for t in self.rejoined if now - t < 60] + [now]
-                if len(self.rejoined) <= 4:
-                    print("sound: the tuning clip again on both, together (the %s)" % ("speaker stalled" if self.phase != "playing" else "TV stalled"), flush=True)
+                if len(self.rejoined) <= 3:
+                    print("sound: the tuning clip again on both, together (the sound wasn't playing)", flush=True)
                     s.together_again()
-            return
+                    return
+            else:
+                return
+            # (it keeps stalling: the sound joins the picture the ordinary way rather than stay silent)
         if self.phase != "playing":  # the picture goes on (after a pause, a jump, a stall): the sound joins it where it is now
             self.seek(s.target(), then_play=True, why="joining the picture; the speaker was %s" % self.phase)
             self.phase = "buffering"

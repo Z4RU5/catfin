@@ -26,6 +26,7 @@ class FakeChromecast:
         # seek_cost: seconds it stands still after a jump, finding the place
         self.tls, self.speed, self.log = tls, speed, log or (lambda *a: None)
         self.can_rate, self.seek_cost, self.rate, self.stream = can_rate, seek_cost, 1.0, {"level": 1.0, "muted": False}
+        self.play_cost = 0.0  # seconds it buffers after a PLAY from paused before it really plays (a real TV: about 0.6)
         self.server = socket.create_server(("127.0.0.1", port))
         self.port = self.server.getsockname()[1]
         self.lock = threading.RLock()
@@ -208,7 +209,10 @@ class FakeChromecast:
         if kind == "PLAY" and self.lose_play:
             self.lose_play -= 1  # (as a real one did once: the press was answered, but it stayed paused)
         elif kind == "PLAY":
+            was = self.state
             self._at(self.position(), "PLAYING")
+            if was == "PAUSED":
+                self.t += self.play_cost
         elif kind == "PAUSE":
             self._at(self.position(), "PAUSED")
         elif kind == "SEEK":

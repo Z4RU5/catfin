@@ -872,6 +872,33 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         self.assertTrue(wait(lambda: self.agent.session.over and self.tv.app is None and self.nest.app is None, 10))
         self.assertEqual(json.loads(db.get_meta("cast_sound"))["tv"]["delays"]["nest"], 0.06)
 
+    def test_the_sound_starts_when_the_picture_really_moves(self):
+        self.tv.play_cost = 0.6  # (a real TV buffers that long after the PLAY)
+        with mock.patch.object(catfin_cast, "USE_SPEED", False):
+            self.together(position=0)
+        self.assertTrue(wait(lambda: self.tv.position() > 0.5, 5))
+        self.assertLess(abs(self.apart()), 0.25)  # (not 0.6 s ahead; the stand-in is only asked every 0.2 s)
+
+    def test_tuning_keeps_playing_when_the_tv_buffers_at_each_start(self):
+        self.tv.play_cost = 0.6
+        video = os.path.join(self.data, "converted", "tune1.mp4")
+        with open(video, "wb") as f:
+            f.write(b"t" * 4000)
+        with mock.patch.object(catfin_cast, "USE_SPEED", False):
+            self.together(position=100)
+        with mock.patch.object(catfin_cast.sound, "tuning", lambda data: (video, None)):
+            self.ask("tune")
+            self.assertTrue(wait(lambda: self.ask("status")["item"] == "measure" and self.tv.media["metadata"]["title"].startswith("Tuning") and
+                                 self.nest.state == "PLAYING" and self.tv.position() > 0.5, 10))
+            loads = self.tv.heard.count("LOAD")
+            hold_on(8)
+            self.assertEqual(self.tv.heard.count("LOAD"), loads)  # no restarts by itself
+            self.assertEqual((self.nest.state, self.tv.state), ("PLAYING", "PLAYING"))
+            self.assertLess(abs(self.apart()), 0.25)
+            self.ask("sound", delay=-200)
+            self.assertTrue(wait(lambda: self.tv.heard.count("LOAD") > loads and self.nest.state == "PLAYING" and self.tv.position() > 9 and
+                                 abs(self.apart()) < 0.25, 10), (self.apart(), self.tv.position()))
+
     def test_without_speeds_small_gaps_are_left_alone_bigger_ones_jump(self):
         with mock.patch.object(catfin_cast, "USE_SPEED", False):
             self.together(position=0)
