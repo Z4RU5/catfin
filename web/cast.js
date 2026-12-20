@@ -231,26 +231,31 @@ window.Cast = (() => {
   // ---------- tuning by eye and ear: the TV shows things hitting each other, the speaker plays the hits; the buttons move
   // the sound until each lands with its picture. Kept for this TV and speaker (the server stores it at once).
   async function tune() {
-    if (!s || !s.sound) {
-      Catfin.toast(s ? 'Choose a speaker for the sound first: the cast button, then “Sound on …”.' : 'Play something on the TV with its sound on the speaker first. The tuning clip plays there, then it goes back.', 7000);
+    if (s && !s.sound) {
+      Catfin.toast('Choose a speaker for the sound first: the cast button, then “Sound on …”.', 7000);
       return;
     }
-    try { await send('tune'); } catch (e) { Catfin.toast(Catfin.esc(e.message)); return; }
-    const was = s.sound.delay;
+    if (!s && !connected() && !(await choose())) return;
+    const where = s ? s.device : tv;
+    try { await send('tune', { device: where.id }); } catch (e) { Catfin.toast(Catfin.esc(e instanceof Catfin.NoNetwork ? 'No connection to ' + Catfin.host() + '.' : e.message), 7000); return; }
+    let was = null, seen = false;  // was: the delay before (ms), once the speaker is there
+    const on = () => s && s.item === 'measure' && s.sound;
     await Catfin.sheet('Tune the sound', (box, close) => {
       const now = () => {
+        if (!on() || s.state !== 'playing' || s.sound.state !== 'playing') return 'Starting on ' + Catfin.esc(where.name) + '…';
         const by = s.sound.delay - was;
-        return s.item !== 'measure' || s.state !== 'playing' ? 'Starting…' : 'Sound set ' + (s.sound.delay / 1000).toFixed(2) + ' s ahead' + (by ? ' (' + (by > 0 ? '+' : '') + by + ' ms)' : '');
+        return 'Sound set ' + (s.sound.delay / 1000).toFixed(2) + ' s ahead' + (by ? ' (' + (by > 0 ? '+' : '') + by + ' ms)' : '');
       };
       const paint = () => {
-        if (!s || !s.sound) return close(null);
-        const by = s.sound.delay - was;
-        box.innerHTML = '<p>Watch the TV and listen to ' + Catfin.esc(s.sound.name) + '. Each hit should sound exactly when it flashes. The scenes change every 8 seconds, so try a few.</p>' +
+        if (on() && was === null) was = s.sound.delay;
+        const by = on() && was !== null ? s.sound.delay - was : 0;
+        box.innerHTML = '<p>Watch the TV and listen to ' + (on() ? Catfin.esc(s.sound.name) : 'the speaker') + '. Each hit should sound exactly when it flashes. The scenes change every 8 seconds, so try a few.</p>' +
           '<p class="tune-now">' + now() + '</p>' +
           '<div class="sheet-btns"><button class="btn" data-d="50">Sound earlier ++</button><button class="btn" data-d="10">Sound earlier</button></div>' +
           '<div class="sheet-btns"><button class="btn" data-d="-10">Sound later</button><button class="btn" data-d="-50">Sound later ++</button></div>' +
           '<div class="sheet-btns">' + (by ? '<button class="btn" data-a="undo">Undo</button>' : '') + '<button class="btn main" data-a="done">Done</button></div>';
         box.querySelectorAll('[data-d]').forEach((b) => b.addEventListener('click', async () => {
+          if (!on()) return;
           try { await send('sound', { delay: s.sound.delay + Number(b.dataset.d) }); } catch (e) { Catfin.toast(Catfin.esc(e.message)); }
           paint();
         }));
@@ -259,10 +264,18 @@ window.Cast = (() => {
         box.querySelector('[data-a=done]').addEventListener('click', () => close(null));
       };
       paint();
-      const t = setInterval(() => { if (!box.isConnected) return clearInterval(t); refresh().then(() => { const p = box.querySelector('.tune-now'); if (!s || !s.sound) close(null); else if (p) p.textContent = now(); }); }, 2000);
+      const started = performance.now();
+      const t = setInterval(() => {
+        if (!box.isConnected) return clearInterval(t);
+        refresh().then(() => {
+          if (on()) { if (!seen || was === null) { seen = true; paint(); } else { const p = box.querySelector('.tune-now'); if (p) p.innerHTML = now(); } }
+          else if (seen || performance.now() - started > 60e3) { Catfin.toast(seen ? 'The tuning stopped on the TV.' : 'The tuning didn’t start on ' + Catfin.esc(where.name) + '.', 6000); close(null); }
+        });
+      }, 1500);
     });
-    try { await send('measured'); } catch (_) { /* nothing was playing any more */ }
-    if (s && s.sound && s.sound.delay !== was) Catfin.toast('Kept for ' + Catfin.esc(s.device.name) + ' and ' + Catfin.esc(s.sound.name) + '.', 4000);
+    const last = on() ? { delay: s.sound.delay, name: s.sound.name } : null;
+    try { if (on()) await send('measured'); } catch (_) { /* nothing was playing any more */ }
+    if (last && was !== null && last.delay !== was) Catfin.toast('Kept for ' + Catfin.esc(where.name) + ' and ' + Catfin.esc(last.name) + '.', 4000);
   }
 
   // ---------- measuring how much later the speaker is heard

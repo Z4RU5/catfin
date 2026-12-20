@@ -815,7 +815,7 @@ async function about() {
   const [s, p] = await Promise.all([load('/api/status'), prefs(true)]);
   let h = '<div class="page"><h1>Settings</h1>' +
     '<h2>Movies and series</h2><div class="sets" id="prefs">' + prefRows(p) + '</div>' +
-    (window.Cast ? '<div class="sets">' + setRow('id="tune"', 'Tune the sound on a speaker', 'When the TV’s sound plays on a speaker: a clip of hits on the TV, and buttons to move the sound until they match.', '') + '</div>' : '') +
+    (window.Cast ? '<div class="sets">' + setRow('id="tune"', 'Tune the sound on a speaker', 'Plays hits on the TV with their sound on the speaker; move the sound until they match. Nothing needs to be playing.', '') + '</div>' : '') +
     '<h2>Audiobooks <small>on this ' + THIS + '</small></h2>' + window.Books.settings() +
     '<h2>About Catfin</h2><dl class="kv">' +
     '<dt>Library</dt><dd>' + s.shows + ' series, ' + s.episodes + ' episodes, ' + plural(s.films, 'movie') + (s.books ? ', ' + plural(s.books, 'audiobook') : '') + '</dd>' +

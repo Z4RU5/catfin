@@ -47,6 +47,7 @@ MENU = "84912283"     # DashCast: a public receiver that shows the address it is
 NS_MENU = "urn:x-cast:com.madmod.dashcast"
 PORT = 8197
 DEVICE = "Chromecast"  # how its saves are marked (state.device)
+TUNE_FOR = 900       # seconds after which a tuning clip left alone isn't started again
 MEASURE = "measure"   # the item that is the clip for measuring a speaker's delay (sound.measuring())
 SAVE_EVERY, ASK_EVERY, PING_EVERY = 10, 5, 5
 SILENT = 20           # seconds without a word from the device: the connection is dead
@@ -274,6 +275,7 @@ class Session(threading.Thread):
         self.files = None
         self.speaker, self.delay, self.hold, self.quiet, self.note, self.kick = None, 0.0, False, False, None, False
         self.measuring, self.back = False, None
+        self.tune_only, self.tune_since = False, 0.0  # tune_only: started for tuning alone, so it ends with it
         self.still, self.go_t, self.paused_by_hand = False, 0.0, False  # still: the phone is listening (no corrections)
         self.heard = []  # how far apart the speaker said it was from where it should be, while the phone listened (s)
         self.moved = 0
@@ -509,14 +511,16 @@ class Session(threading.Thread):
     def measure(self, how="clicks"):
         """Plays the measuring clip: the TV clicks low on every whole second, the speaker high on every half second, both
         heard at once; the phone works out how far apart they are (cast.js) and sends the delay."""
-        if not self.speaker:
-            raise Refused("Choose the speaker first.")
-        tune = how == "tune"  # (by eye and ear: hits on the TV, their sound on the speaker alone)
+        tune = how == "tune"
+        if not self.speaker and not (tune and self.v is None and self.agent.sound_for(self.device["id"]).get("id")):  # (from the menu the
+            raise Refused("Choose the speaker first.")                                                           #  speaker comes with the clip)  # (by eye and ear: hits on the TV, their sound on the speaker alone)
         video, _ = sound.tuning(self.agent.data) if tune else sound.measuring(self.agent.data)
         with self.lock:
             if self.v and self.v["item"] != MEASURE:
                 self.back = (self.v["item"], self.position())
             self.measuring = not tune
+            if tune and not (self.v and self.v["item"] == MEASURE):
+                self.tune_since = time.monotonic()
             self._show({"item": MEASURE, "file": sound.TUNE if tune else "measure4", "title": "Tuning the sound" if tune else "Measuring the sound",
                         "label": "Each hit with its sound" if tune else "Clicks from the TV and the speaker",
                         "path": video, "mime": "video/mp4", "stamp": stamp(video), "duration": sound.TUNE_CLIP if tune else sound.CLIP, "subs": [], "sub": None,
@@ -530,6 +534,8 @@ class Session(threading.Thread):
             self.measuring, self.still, back, self.back = False, False, self.back, None
             if back:
                 self.load(back[0], back[1])
+            elif self.tune_only:
+                self.end()
             elif self.v and self.v["item"] == MEASURE:
                 self.video_over()
 
@@ -830,8 +836,8 @@ class Session(threading.Thread):
             self._media("EDIT_TRACKS_INFO", activeTrackIds=want, textTrackStyle=TEXT_STYLE)  # chosen while it was starting
 
     def _finished(self):
-        if self.v["item"] == MEASURE and self.v["file"] == sound.TUNE:  # (still tuning: from the start again)
-            return self.measure("tune")
+        if self.v["item"] == MEASURE and self.v["file"] == sound.TUNE and time.monotonic() - self.tune_since < TUNE_FOR:
+            return self.measure("tune")  # (still tuning: from the start again)
         if self.v["item"] == MEASURE:  # (the clip ran out before the phone was done: back to the episode all the same)
             print("the measuring clip ran out", flush=True)
             return self.measured()
@@ -1380,6 +1386,15 @@ class Agent:
                 s = self.session
                 if do == "load" and q.get("item"):
                     self.start(q)
+                elif do == "tune":  # by eye and ear: from whatever is there, or from nothing (then it ends with the tuning)
+                    if not (s and not s.over and s.speaker) and not self.sound_for(q.get("device") or (s.device["id"] if s else "")).get("id"):
+                        raise Refused("Choose a speaker for this TV’s sound first: play something there, then the cast button and “Sound on …”.")
+                    if not self.running(q):
+                        self.start({"device": q.get("device")})
+                        self.session.tune_only = True
+                    s = self.session
+                    s.unattended, s.touched = 0, time.monotonic()
+                    s.measure("tune")
                 elif do == "menu":
                     self.start({"device": q.get("device")})
                 elif do == "key":
@@ -1392,7 +1407,7 @@ class Agent:
                         raise Refused("Nothing is playing on a Chromecast.")
                     s.unattended, s.touched = 0, time.monotonic()
                     {"play": s.play, "pause": s.pause, "next": s.next, "stop": s.video_over, "seek": lambda: s.seek(q.get("position")),
-                     "volume": lambda: s.set_volume(q.get("level"), q.get("muted")), "subs": lambda: s.set_subs(q.get("lang")), "sound": lambda: self.sound(s, q), "measure": s.measure, "measured": s.measured, "tune": lambda: s.measure("tune"),
+                     "volume": lambda: s.set_volume(q.get("level"), q.get("muted")), "subs": lambda: s.set_subs(q.get("lang")), "sound": lambda: self.sound(s, q), "measure": s.measure, "measured": s.measured, 
                      "listen": lambda: s.listen(True), "listened": lambda: s.listen(False, q.get("d"))}[do]()
             return self.status()
         except Refused as e:

@@ -827,9 +827,25 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
                 self.tv._at(2.9, "PLAYING")  # (the clip's end: it starts again)
             self.assertTrue(wait(lambda: self.ask("status")["item"] == "measure" and self.tv.position() < 2 and self.tv.state == "PLAYING", 10))
         self.ask("measured")
-        self.assertTrue(wait(lambda: self.ask("status")["item"] == self.iid(1) and self.nest.state == "PLAYING" and self.tv.stream["muted"]))
-        self.assertGreaterEqual(self.tv.position(), 100)
+        self.assertTrue(wait(lambda: self.ask("status")["item"] == self.iid(1) and self.tv.position() >= 100 and self.nest.state == "PLAYING" and self.tv.stream["muted"]),
+                        (self.tv.position(), self.agent.handle({"do": "status"})))  # (back where the episode was)
         self.assertEqual(self.ask("status")["sound"]["delay"], -250)
+
+    def test_tuning_from_nothing_ends_with_it(self):
+        video = os.path.join(self.data, "converted", "tune1.mp4")
+        with open(video, "wb") as f:
+            f.write(b"t" * 4000)
+        with mock.patch.object(catfin_cast.sound, "tuning", lambda data: (video, None)):
+            self.assertIn("speaker", self.agent.handle({"do": "tune", "device": "tv"})["error"])  # no speaker chosen for this TV yet
+            db.set_meta("cast_sound", json.dumps({"tv": {"id": "nest", "delays": {"nest": 0.1}}}))
+            self.ask("tune", device="tv")
+            self.assertTrue(wait(lambda: (self.ask("status") or {}).get("item") == "measure" and self.tv.media and self.tv.media["metadata"]["title"].startswith("Tuning") and
+                                 self.nest.state == "PLAYING" and self.tv.state == "PLAYING", 15), self.agent.handle({"do": "status"}))
+        self.assertEqual(self.ask("status")["sound"]["delay"], 100)
+        self.ask("sound", delay=60)
+        self.ask("measured")
+        self.assertTrue(wait(lambda: self.agent.session.over and self.tv.app is None and self.nest.app is None, 10))
+        self.assertEqual(json.loads(db.get_meta("cast_sound"))["tv"]["delays"]["nest"], 0.06)
 
     def test_the_clip_running_out_goes_back_to_the_episode(self):
         self.together(position=100)
