@@ -706,6 +706,7 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
 
     def test_a_speaker_that_goes_away_gives_the_sound_back(self):
         self.together(position=0)
+        self.assertTrue(wait(lambda: self.tv.stream["muted"], 10))  # (the speaker has the sound first)
         self.agent.session.speaker.device["port"] = 9  # unplugged: nobody answers there any more
         self.nest.drop()
         with mock.patch.object(catfin_cast, "LOST_FOR", 1):
