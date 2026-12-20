@@ -850,7 +850,7 @@ class Session(threading.Thread):
         if self.sound_waits and k and self.phase == "playing":  # the picture really moves now: the sound goes with it
             self.sound_waits = 0
             k.play()
-            k.settle_until = now + SETTLE
+            k.settle_until, k.base, k.samples = now + SETTLE, None, []
             print("picture and sound off together at %.1f s, the TV %d ms after its PLAY (delay %d ms)" % (self.pos, (now - self.go_t) * 1000, self.delay * 1000), flush=True)
         if self.speaker and before == "playing" and self.phase == "buffering":
             print("the TV stalled at %.1f s" % self.pos, flush=True)
@@ -930,6 +930,7 @@ class Speaker(threading.Thread):
         self.media = self.load_id = self.rate_id = None
         self.phase, self.pos, self.pos_t, self.rate = "making", 0.0, time.monotonic(), 1.0
         self.can_nudge, self.nudge_until, self.lag, self.jumped = USE_SPEED, 0, 0.3, False
+        self.base = 0.0  # how far apart the two settled after their start together (s; None: not looked yet): kept, as tuned with it
         self.rejoined = []  # when the tuning clip was started again on both to bring them together (not too often)
         self.samples, self.settle_until, self.moved, self.noted = [], 0, 0, 0.0
         self.answers, self.compared = 0, None  # statuses with a time from the speaker; the pair of answers compared last
@@ -1012,6 +1013,8 @@ class Speaker(threading.Thread):
         """A jump: the speaker is silent while it finds the place, so it goes `lag` further, learned from the jumps before."""
         to = max(0.0, to + (self.lag if then_play else 0))
         print("sound: jump from %.2f to %.2f s%s" % (self.position(), to, why and " (%s)" % why), flush=True)
+        if self.base is None:  # (moved before it was looked at: no starting point to keep)
+            self.base = 0.0
         self._media("SEEK", currentTime=to, **({"resumeState": "PLAYBACK_START"} if then_play else {}))
         self.pos, self.pos_t = to, time.monotonic()
         self.jumped, self.samples, self.settle_until = then_play, [], time.monotonic() + SETTLE
@@ -1053,7 +1056,7 @@ class Speaker(threading.Thread):
             print("sound: moved %+d ms by speed (%.1f s)" % (total * 1000, abs(total) / NUDGE), flush=True)
         else:
             self.nudge_until = 0
-            self.seek(self.s.target(), then_play=True, why="the delay changed by %+d ms" % (by * 1000))
+            self.seek(self.s.target() + (self.base or 0), then_play=True, why="the delay changed by %+d ms" % (by * 1000))
 
     def _back_to_speed(self, until):
         with self.lock:
@@ -1100,7 +1103,7 @@ class Speaker(threading.Thread):
                 return
             # (it keeps stalling: the sound joins the picture the ordinary way rather than stay silent)
         if self.phase != "playing":  # the picture goes on (after a pause, a jump, a stall): the sound joins it where it is now
-            self.seek(s.target(), then_play=True, why="joining the picture; the speaker was %s" % self.phase)
+            self.seek(s.target() + (self.base or 0), then_play=True, why="joining the picture; the speaker was %s" % self.phase)
             self.phase = "buffering"
             return
         if s.still:  # the phone is listening to the measuring clicks: only noted
@@ -1116,17 +1119,22 @@ class Speaker(threading.Thread):
         if self.compared is not None and (pair[0] == self.compared[0] or pair[1] == self.compared[1]):
             return
         self.compared = pair
-        apart = self.position(now) - s.target()  # more than 0: the sound is ahead
+        apart = self.position(now) - s.target() - (self.base or 0)  # more than 0: the sound is ahead (of where it started)
         if self.jumped:  # how far that jump fell short: the next one goes that much further (not from a wild answer)
             if abs(apart) < NUDGE_UP_TO:
                 self.lag = max(0.0, min(1.5, self.lag - apart))
             self.jumped = False
         self.samples = (self.samples + [apart])[-SAMPLES:]
         if len(self.samples) >= 2 and all(abs(a) > JUMP_NOW for a in self.samples[-2:]):  # far off, twice: at once
-            return self.seek(s.target(), then_play=True, why="%d and %d ms apart" % (self.samples[-2] * 1000, apart * 1000))
+            return self.seek(s.target() + (self.base or 0), then_play=True, why="%d and %d ms apart" % (self.samples[-2] * 1000, apart * 1000))
         if len(self.samples) < SAMPLES:
             return
         off = sorted(self.samples)[SAMPLES // 2]
+        if self.base is None:  # just started together: how they stand now is how they were tuned (the TV says PLAYING
+            self.base = off if abs(off) < NUDGE_UP_TO else 0.0  # only once it is ~0.4 s in): kept, only changes from it are corrected
+            self.samples = []
+            print("sound: started %d ms from the picture's place; kept as the starting point" % (self.base * 1000), flush=True)
+            return
         if abs(off) <= (CLOSE_ENOUGH if self.can_nudge else JUMP_OVER):
             self.steady_since = self.steady_since or now
             return
@@ -1138,7 +1146,7 @@ class Speaker(threading.Thread):
             self.nudge_until = now + abs(off) / NUDGE
             print("sound: %s for %.1f s (%s ms apart)" % ("slower" if off > 0 else "faster", abs(off) / NUDGE, looks), flush=True)
         else:
-            self.seek(s.target(), then_play=True, why="%s ms apart" % looks)
+            self.seek(s.target() + (self.base or 0), then_play=True, why="%s ms apart" % looks)
 
     # --- the thread
     def run(self):

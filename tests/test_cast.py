@@ -628,10 +628,12 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         """Together within that many seconds by `seconds`, and still a second later."""
         return wait(lambda: abs(self.apart()) < within, seconds) and (hold_on(1) or abs(self.apart()) < within)
 
-    def together(self, n=1, **q):
+    def together(self, n=1, settled=True, **q):
         self.ask("load", item=self.iid(n), device="tv", **q)
         self.ask("sound", device="nest")  # (straight after: still the start of the video)
         self.assertTrue(wait(lambda: self.ask("status")["state"] == "playing" and self.nest.state == "PLAYING", 10), self.agent.handle({"do": "status"}))
+        if settled:  # (how the two stand after the start is kept: a test moves one only after that was looked at)
+            self.assertTrue(wait(lambda: self.agent.session.speaker is None or self.agent.session.speaker.base is not None, 10))
 
     def test_both_start_at_the_same_second_and_the_tv_is_quiet(self):
         db.run("INSERT INTO state (user, item_id, position, duration, updated_at) VALUES ('me', ?, 200, 600, 1)", (self.iid(1),))
@@ -898,6 +900,22 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
             self.ask("sound", delay=-200)
             self.assertTrue(wait(lambda: self.tv.heard.count("LOAD") > loads and self.nest.state == "PLAYING" and self.tv.position() > 9 and
                                  abs(self.apart()) < 0.25, 10), (self.apart(), self.tv.position()))
+
+    def test_how_they_stood_after_the_start_is_kept_as_tuned(self):
+        self.tv.play_cost = 0.6
+        with mock.patch.object(catfin_cast, "USE_SPEED", False):
+            self.together(position=0, settled=False)
+            with self.nest.lock:
+                self.nest._at(self.nest.position() - 0.4, "PLAYING")  # (the TV said PLAYING only once it was 0.4 s in)
+            heard = len(self.nest.heard)
+            self.assertTrue(wait(lambda: self.agent.session.speaker.base is not None and self.agent.session.speaker.base < -0.3, 8))
+            hold_on(3)
+            self.assertNotIn("SEEK", self.nest.heard[heard:])  # (the tuning was done with it as it is)
+            with self.nest.lock:
+                self.nest._at(self.nest.position() + 0.3, "PLAYING")  # a real drift from there: put back to the starting point
+            base = self.agent.session.speaker.base
+            self.assertTrue(wait(lambda: "SEEK" in self.nest.heard[heard:], 8))
+            self.assertTrue(wait(lambda: abs(self.apart() - base) < 0.15, 8), (self.apart(), base))
 
     def test_without_speeds_small_gaps_are_left_alone_bigger_ones_jump(self):
         with mock.patch.object(catfin_cast, "USE_SPEED", False):
