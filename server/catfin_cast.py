@@ -279,6 +279,7 @@ class Session(threading.Thread):
         self.still, self.go_t, self.paused_by_hand = False, 0.0, False  # still: the phone is listening (no corrections)
         self.heard = []  # how far apart the speaker said it was from where it should be, while the phone listened (s)
         self.moved = 0
+        self.answers = 0  # how many statuses with a time the TV has sent (the speaker is compared with fresh ones only)
         if iid:
             self.load(iid, position)  # refuses before anything starts
         self.files = agent.take_files(self, device["host"])
@@ -823,7 +824,10 @@ class Session(threading.Thread):
             return
         if st.get("currentTime") is not None:
             self.pos, self.pos_t = float(st["currentTime"]), now
+            self.answers += 1
         self.phase = {"PLAYING": "playing", "PAUSED": "paused"}.get(player, "buffering")
+        if self.speaker and before == "playing" and self.phase == "buffering":
+            print("the TV stalled at %.1f s" % self.pos, flush=True)
         if self.phase in ("playing", "paused") and not self.started:
             self.started, self.saved_t = True, now
         if self.phase == "paused" and before != "paused":
@@ -898,6 +902,7 @@ class Speaker(threading.Thread):
         self.phase, self.pos, self.pos_t, self.rate = "making", 0.0, time.monotonic(), 1.0
         self.can_nudge, self.nudge_until, self.lag, self.jumped = True, 0, 0.3, False
         self.samples, self.settle_until, self.moved, self.noted = [], 0, 0, 0.0
+        self.answers, self.compared = 0, None  # statuses with a time from the speaker; the pair of answers compared last
         self.steady_since = None  # since when the two have stayed in step without a correction (for measuring)
 
     # --- what it plays
@@ -973,9 +978,10 @@ class Speaker(threading.Thread):
         self._media("PAUSE")
         self.pos, self.pos_t, self.phase = self.position(), time.monotonic(), "paused"
 
-    def seek(self, to, then_play=False):
+    def seek(self, to, then_play=False, why=""):
         """A jump: the speaker is silent while it finds the place, so it goes `lag` further, learned from the jumps before."""
         to = max(0.0, to + (self.lag if then_play else 0))
+        print("sound: jump from %.2f to %.2f s%s" % (self.position(), to, why and " (%s)" % why), flush=True)
         self._media("SEEK", currentTime=to, **({"resumeState": "PLAYBACK_START"} if then_play else {}))
         self.pos, self.pos_t = to, time.monotonic()
         self.jumped, self.samples, self.settle_until = then_play, [], time.monotonic() + SETTLE
@@ -1026,7 +1032,7 @@ class Speaker(threading.Thread):
         if self.phase == "buffering" and now < self.settle_until + 8 or self.phase != "playing" and now < self.settle_until:
             return  # (on its way)
         if self.phase != "playing":  # the picture goes on (after a pause, a jump, a stall): the sound joins it where it is now
-            self.seek(s.target(), then_play=True)
+            self.seek(s.target(), then_play=True, why="joining the picture; the speaker was %s" % self.phase)
             self.phase = "buffering"
             return
         if s.still:  # the phone is listening to the measuring clicks: only noted
@@ -1036,13 +1042,20 @@ class Speaker(threading.Thread):
             return
         if now < self.settle_until or self.nudge_until:
             return
+        # Only a fresh answer from each counts: between answers both positions are only worked out, and one answer that
+        # came late (or a picture that hung for a moment) must not be enough to jump the sound back.
+        pair = (s.answers, self.answers)
+        if self.compared is not None and (pair[0] == self.compared[0] or pair[1] == self.compared[1]):
+            return
+        self.compared = pair
         apart = self.position(now) - s.target()  # more than 0: the sound is ahead
-        if self.jumped:  # how far that jump fell short: the next one goes that much further
-            self.lag = max(0.0, min(3.0, self.lag - apart))
+        if self.jumped:  # how far that jump fell short: the next one goes that much further (not from a wild answer)
+            if abs(apart) < NUDGE_UP_TO:
+                self.lag = max(0.0, min(1.5, self.lag - apart))
             self.jumped = False
-        if abs(apart) > JUMP_NOW:
-            return self.seek(s.target(), then_play=True)
         self.samples = (self.samples + [apart])[-SAMPLES:]
+        if len(self.samples) >= 2 and all(abs(a) > JUMP_NOW for a in self.samples[-2:]):  # far off, twice: at once
+            return self.seek(s.target(), then_play=True, why="%d and %d ms apart" % (self.samples[-2] * 1000, apart * 1000))
         if len(self.samples) < SAMPLES:
             return
         off = sorted(self.samples)[SAMPLES // 2]
@@ -1050,12 +1063,14 @@ class Speaker(threading.Thread):
             self.steady_since = self.steady_since or now
             return
         self.steady_since = None
+        looks = ", ".join("%d" % (a * 1000) for a in self.samples)
         if self.can_nudge and abs(off) <= NUDGE_UP_TO:
             self.samples = []
             self.set_rate(1 - NUDGE if off > 0 else 1 + NUDGE)
             self.nudge_until = now + abs(off) / NUDGE
+            print("sound: %s for %.1f s (%s ms apart)" % ("slower" if off > 0 else "faster", abs(off) / NUDGE, looks), flush=True)
         else:
-            self.seek(s.target(), then_play=True)
+            self.seek(s.target(), then_play=True, why="%s ms apart" % looks)
 
     # --- the thread
     def run(self):
@@ -1145,6 +1160,7 @@ class Speaker(threading.Thread):
             rid = m.get("requestId")
             if kind in ("INVALID_REQUEST", "ERROR") and rid and rid == self.rate_id:
                 self.can_nudge, self.nudge_until, self.rate = False, 0, 1.0  # this speaker can't: it jumps instead
+                print("sound: %s won't change its speed, so it jumps instead" % self.device["name"], flush=True)
             elif kind == "LOAD_FAILED" and rid == self.load_id:
                 self.end("%s can’t play this sound, so it stays on the TV." % self.device["name"])
             elif kind == "MEDIA_STATUS" and not 0 < (rid or 0) < self.moved:
@@ -1166,10 +1182,14 @@ class Speaker(threading.Thread):
             rate = float(st["playbackRate"])
             if rid and rid == self.rate_id and abs(rate - self.rate) > 0.001:
                 self.can_nudge, self.nudge_until = False, 0
+                print("sound: %s kept its own speed, so it jumps instead" % self.device["name"], flush=True)
             self.rate = rate
         if st.get("currentTime") is not None:
             self.pos, self.pos_t = float(st["currentTime"]), time.monotonic()
-        self.phase = {"PLAYING": "playing", "PAUSED": "paused"}.get(player, "buffering")
+            self.answers += 1
+        before, self.phase = self.phase, {"PLAYING": "playing", "PAUSED": "paused"}.get(player, "buffering")
+        if before == "playing" and self.phase == "buffering" and not self.jumped:
+            print("sound: %s stalled at %.1f s" % (self.device["name"], self.pos), flush=True)
 
 
 def see_off(device, launched, app_session, app_id=APP, until=0.0, replaced=lambda: False):

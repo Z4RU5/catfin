@@ -658,9 +658,22 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         self.together(position=0)
         with self.nest.lock:
             self.nest._at(self.nest.position() + 0.5, "PLAYING")  # half a second ahead
-        self.assertTrue(wait(lambda: self.nest.heard.count("SEEK") >= 1, 8))
-        self.assertTrue(self.close_and_stays(0.15))
+        self.assertTrue(wait(lambda: self.nest.heard.count("SEEK") >= 2, 15))
+        self.assertTrue(self.close_and_stays(0.06, 15))  # (the first jump falls 0.1 s short: the second one, learned from it, doesn't)
         self.assertGreater(self.agent.session.speaker.lag, 0.25)  # it learned that a jump costs about 0.4 s
+
+    def test_one_odd_answer_doesnt_make_it_jump(self):
+        self.together(position=0)
+        self.assertTrue(self.close_and_stays(0.06))
+        heard = len(self.nest.heard)
+        with self.nest.lock:
+            self.nest._at(self.nest.position() + 1.3, "PLAYING")  # (as a late answer from the TV would look)
+        hold_on(0.1)
+        with self.nest.lock:
+            self.nest._at(self.nest.position() - 1.3, "PLAYING")
+        hold_on(3)
+        self.assertNotIn("SEEK", self.nest.heard[heard:])
+        self.assertNotIn("SET_PLAYBACK_RATE", self.nest.heard[heard:])
 
     def test_pause_seek_and_play_are_followed(self):
         self.together(position=0)
