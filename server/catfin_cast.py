@@ -402,7 +402,8 @@ class Session(threading.Thread):
                     "subs_label": on["label"] if on else None, "note": self.note,
                     "sound": {"id": k.device["id"], "name": k.device["name"], "state": k.phase, "delay": round(self.delay * 1000),
                               "apart": round((k.position() - self.target()) * 1000) if k.ready() and self.phase == "playing" else None,
-                              "heard": self.mean_heard(), "steady": k.steady()} if k else None}
+                              "heard": self.mean_heard(), "steady": k.steady(),
+                              "moving": bool(k.nudge_until or k.phase == "buffering")} if k else None}
 
     # --- talking to it
     def _send(self, dest, ns, **body):
@@ -495,10 +496,14 @@ class Session(threading.Thread):
             self.speaker.prepare(self.v)  # (else the picture plays on with its own sound until the speaker joins in)
 
     def set_delay(self, seconds):
+        """A new delay moves the speaker's sound by exactly the difference, by a short change of its speed (no jump: a
+        jump is silent for a moment and lands only about where it should), so each tap of the tuning is heard as it is."""
         with self.lock:
-            self.delay = max(-2.0, min(2.0, float(seconds)))
-            if self.speaker and self.speaker.ready() and self.phase == "playing":
-                self.speaker.seek(self.target(), then_play=True)
+            new = max(-2.0, min(2.0, float(seconds)))
+            by, self.delay = new - self.delay, new
+            k = self.speaker
+            if k and k.ready() and self.phase == "playing" and k.phase == "playing":
+                k.shift(by, time.monotonic())
 
     def _sound_back(self, why=None):
         k, self.speaker, self.hold = self.speaker, None, False
@@ -1002,6 +1007,34 @@ class Speaker(threading.Thread):
         if muted is not None:
             self.muted = bool(muted)
             self._send(castv2.PLATFORM, castv2.NS_RECEIVER, type="SET_VOLUME", volume={"muted": self.muted})
+
+    def shift(self, by, now):
+        """The sound `by` seconds further on than it is now (the delay changed by that): by speed where it can, else a jump.
+        A speed change already under way is taken into account, so taps in a row add up exactly."""
+        left = (self.nudge_until - now) * (self.rate - 1.0) if self.nudge_until and now < self.nudge_until else 0.0
+        total = left + by  # (seconds the sound still has to gain; below 0: to lose)
+        self.samples, self.steady_since = [], None
+        if abs(total) < 0.002:
+            if self.nudge_until:
+                self.nudge_until, self.settle_until = 0, now + SETTLE
+                self.set_rate(1.0)
+            return
+        if self.can_nudge and abs(total) <= NUDGE_UP_TO:
+            self.set_rate(1 + NUDGE if total > 0 else 1 - NUDGE)
+            until = self.nudge_until = now + abs(total) / NUDGE
+            timer = threading.Timer(abs(total) / NUDGE, self._back_to_speed, (until,))  # (on time: the loop looks only 4 times a second)
+            timer.daemon = True
+            timer.start()
+            print("sound: moved %+d ms by speed (%.1f s)" % (total * 1000, abs(total) / NUDGE), flush=True)
+        else:
+            self.nudge_until = 0
+            self.seek(self.s.target(), then_play=True, why="the delay changed by %+d ms" % (by * 1000))
+
+    def _back_to_speed(self, until):
+        with self.lock:
+            if self.nudge_until == until and not self.over:
+                self.nudge_until, self.settle_until = 0, time.monotonic() + SETTLE
+                self.set_rate(1.0)
 
     def steady(self):
         """For how many seconds the two have stayed in step by themselves (0: not now)."""

@@ -684,6 +684,17 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         self.assertTrue(wait(lambda: self.nest.state == "PLAYING" and abs(self.apart()) < 0.15, 8), self.apart())
         self.assertGreaterEqual(self.nest.position(), 300)
 
+    def test_a_new_delay_moves_the_sound_by_exactly_that_without_a_jump(self):
+        self.together(position=0)
+        self.assertTrue(self.close_and_stays(0.03))
+        heard = len(self.nest.heard)
+        for _ in range(3):
+            self.ask("sound", delay=self.ask("status")["sound"]["delay"] + 10)  # three taps in a row: 30 ms in all
+        self.assertTrue(wait(lambda: not self.ask("status")["sound"]["moving"], 5))
+        self.assertLess(abs(self.nest.position() - self.tv.position() - 0.03), 0.015)
+        self.assertNotIn("SEEK", self.nest.heard[heard:])
+        self.assertIn("SET_PLAYBACK_RATE", self.nest.heard[heard:])
+
     def test_the_delay_is_kept_for_the_pair(self):
         self.together(position=0)
         self.ask("sound", delay=250)  # the speaker is heard a quarter second later than the TV shows
