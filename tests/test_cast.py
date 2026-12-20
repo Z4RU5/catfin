@@ -798,6 +798,26 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
             self.nest._at(self.nest.position() + 0.5, "PLAYING")  # drifted: not steady until it's caught up
         self.assertTrue(wait(lambda: self.ask("status")["sound"]["steady"] == 0, 10))
 
+    def test_tuning_by_eye_and_ear(self):
+        self.together(position=100)
+        video = os.path.join(self.data, "converted", "tune1.mp4")
+        with open(video, "wb") as f:
+            f.write(b"t" * 4000)
+        with mock.patch.object(catfin_cast.sound, "tuning", lambda data: (video, None)), mock.patch.object(catfin_cast.sound, "TUNE_CLIP", 3):
+            self.ask("tune")
+            self.assertTrue(wait(lambda: self.ask("status")["item"] == "measure" and self.tv.media["metadata"]["title"].startswith("Tuning") and
+                                 self.nest.state == "PLAYING" and self.tv.state == "PLAYING"))
+            self.assertIn("measure", self.made)
+            self.assertTrue(wait(lambda: self.tv.stream["muted"]))  # the hits are heard from the speaker alone
+            self.ask("sound", delay=-250)
+            with self.tv.lock:
+                self.tv._at(2.9, "PLAYING")  # (the clip's end: it starts again)
+            self.assertTrue(wait(lambda: self.ask("status")["item"] == "measure" and self.tv.position() < 2 and self.tv.state == "PLAYING", 10))
+        self.ask("measured")
+        self.assertTrue(wait(lambda: self.ask("status")["item"] == self.iid(1) and self.nest.state == "PLAYING" and self.tv.stream["muted"]))
+        self.assertGreaterEqual(self.tv.position(), 100)
+        self.assertEqual(self.ask("status")["sound"]["delay"], -250)
+
     def test_the_clip_running_out_goes_back_to_the_episode(self):
         self.together(position=100)
         video = os.path.join(self.data, "converted", "measure4.mp4")
@@ -870,17 +890,33 @@ class SoundFiles(unittest.TestCase):
         sound = catfin_cast.sound
         self.assertFalse(sound.backfill(self.data))  # no speaker paired: nothing is made
         db.set_meta("cast_sound", json.dumps({"tv": {"id": "nest"}}))
+        self.assertTrue(sound.backfill(self.data))  # the tuning clip first (its picture and its sound)
         self.assertTrue(sound.backfill(self.data))
         self.assertTrue(sound.backfill(self.data))
         self.assertFalse(sound.backfill(self.data))
-        self.assertEqual(len(self.made), 2)
-        self.assertEqual(sorted(n for n in os.listdir(os.path.join(self.data, "converted")) if "sound" in n), ["a.sound.m4a", "b.sound.m4a"])
+        self.assertEqual(len(self.made), 4)
+        self.assertEqual(sorted(n for n in os.listdir(os.path.join(self.data, "converted")) if "sound" in n), ["a.sound.m4a", "b.sound.m4a", "tune1.sound.m4a"])
         time.sleep(0.01)
         with open(os.path.join(self.data, "converted", "a.mp4"), "wb") as f:  # a new copy (another soundtrack): made again
             f.write(b"w")
         self.assertTrue(sound.backfill(self.data))
-        self.assertEqual(len(self.made), 3)
+        self.assertEqual(len(self.made), 5)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+class TuningClip(unittest.TestCase):
+    def test_every_hit_is_heard_on_its_odd_second(self):
+        data = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, data, True)
+        os.makedirs(os.path.join(data, "converted"))
+        with mock.patch.object(catfin_cast.sound, "TUNE_CLIP", 10):
+            video, path = catfin_cast.sound.tuning(data)
+        self.assertTrue(os.path.getsize(video) > 0)
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-ac", "1", "-ar", "8000", "-f", "s16le", "-"], capture_output=True, check=True).stdout
+        x = struct.unpack("<%dh" % (len(raw) // 2), raw)
+        starts = [round(i / 8000, 2) for i in range(1, len(x)) if abs(x[i]) > 1500 and all(abs(v) <= 1500 for v in x[max(0, i - 4000):i])]
+        self.assertEqual(starts, [1.0, 3.0, 5.0, 7.0, 9.0])

@@ -4,6 +4,8 @@
   converter once a speaker is paired with a TV (wanted()), so a cast never waits for it; else by the cast agent itself.
 - measuring(): a short clip for measuring how much later the speaker is heard than the TV: the TV's sound clicks at
   1 kHz every 3 s, the speaker's at 3 kHz halfway between. The phone listens to both at once.
+- tuning(): a clip for setting the delay by eye and ear: something hits something on every odd second (a ball and a
+  wall, a falling block, two bars, a bar on a line, 8 s each, round and round), with a flash and a sound of its own.
 """
 import json
 import os
@@ -17,6 +19,10 @@ RATE = "128k"
 CLIP = 240  # seconds of the measuring clip (long enough for any wait; it ends when the phone is done)
 EVERY = 3  # seconds between two clicks of one device (the other clicks halfway: up to 1.5 s late or early can be told apart)
 LOW, HIGH = 1000, 3000  # the TV's and the speaker's clicks (Hz)
+
+
+TUNE_CLIP = 320  # seconds of the tuning clip (it starts again when it runs out)
+TUNE = "tune1"   # its file id (a new one for each new kind of clip)
 
 
 def path_for(data, fid):
@@ -85,6 +91,41 @@ def measuring(data):
     return video, sound
 
 
+def tuning(data, gentle=False):
+    """(the clip for the TV, its sound for the speaker), made once. Every scene's hit is on an odd second, exactly."""
+    video, sound = os.path.join(data, "converted", TUNE + ".mp4"), path_for(data, TUNE)
+    if os.path.isfile(video) and fresh(data, TUNE, video):
+        return video, sound
+    scene = "mod(floor(t/8),4)"
+    m, u = "mod(t+1,2)", "(mod(t,2)-1)"  # m: seconds since the last hit; u: -1..1, 0 at a hit
+    noise = "(random(0)*2-1)"
+    hits = ["0.6*%s*exp(-40*%s)+0.7*sin(2*PI*150*t)*exp(-25*%s)" % (noise, m, m),  # a ball on a wall: a clack
+            "0.9*sin(2*PI*80*t)*exp(-15*%s)+0.3*%s*exp(-60*%s)" % (m, noise, m),  # a block on the floor: a thud
+            "0.8*%s*exp(-50*%s)" % (noise, m),  # two bars: a clap
+            "0.5*sin(2*PI*1800*t)*exp(-10*%s)+0.3*sin(2*PI*3600*t)*exp(-14*%s)" % (m, m)]  # a bar on a line: a ding
+    audio = "aevalsrc='lt(%s,0.4)*(%s)':s=48000:d=%d" % (m, "+".join("eq(%s,%d)*(%s)" % (scene, i, h) for i, h in enumerate(hits)), TUNE_CLIP)
+    on = lambda i: "enable='eq(%s,%d)'" % (scene, i)
+    picture = ("[0]drawbox=x=580:y=0:w=24:h=360:color=gray:t=fill:%s,drawbox=x=0:y=300:w=640:h=16:color=gray:t=fill:%s,"
+               "drawbox=x=200:y=200:w=240:h=6:color=gray:t=fill:%s[bg];[1]split[b1][b2];[2]split[c1][c2];"
+               "[bg][b1]overlay=x='540-abs%s*480':y=160:eval=frame:%s[a];"
+               "[a][b2]overlay=x=300:y='260-%s*%s*240':eval=frame:%s[b];"
+               "[b][c1]overlay=x='300-abs%s*260':y=120:eval=frame:%s[c];"
+               "[c][c2]overlay=x='320+abs%s*260':y=120:eval=frame:%s[d];"
+               "[d][3]overlay=x=260:y='180-abs%s*180':eval=frame:%s,"
+               "drawbox=x=0:y=0:w=640:h=360:color=white:t=fill:enable='lt(%s,0.035)'[v]"
+               % (on(0), on(1), on(3), u, on(0), u, u, on(1), u, on(2), u, on(2), u, on(3), m))
+    tmp = "%s.%d.tmp" % (video, os.getpid())  # (the converter makes it ahead; the cast agent, if asked before that's done)
+    _ffmpeg(["-f", "lavfi", "-i", "color=c=black:s=640x360:r=50:d=%d" % TUNE_CLIP, "-f", "lavfi", "-i", "color=c=white:s=40x40:r=50",
+             "-f", "lavfi", "-i", "color=c=white:s=20x120:r=50", "-f", "lavfi", "-i", "color=c=white:s=120x20:r=50", "-f", "lavfi", "-i", audio,
+             "-filter_complex", picture, "-map", "[v]", "-map", "4", "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", RATE, "-shortest", "-movflags", "+faststart", "-f", "mp4", tmp], gentle)
+    os.replace(tmp, video)
+    tmp = "%s.%d.tmp" % (sound, os.getpid())
+    _ffmpeg(["-f", "lavfi", "-i", audio, "-ac", "2", "-c:a", "aac", "-b:a", RATE, "-movflags", "+faststart", "-f", "mp4", tmp], gentle)
+    os.replace(tmp, sound)
+    return video, sound
+
+
 _failed = set()  # files whose sound couldn't be made: not tried again until the next start
 _tidied = False
 
@@ -94,7 +135,7 @@ def tidy(data):
     folder = os.path.join(data, "converted")
     for name in os.listdir(folder) if os.path.isdir(folder) else []:
         parts = name.split(".")
-        if len(parts) > 3 and parts[-1] == "tmp" and parts[-3] == "m4a" and parts[-2].isdigit():
+        if len(parts) > 3 and parts[-1] == "tmp" and parts[-3] in ("m4a", "mp4") and parts[-2].isdigit():
             try:
                 os.kill(int(parts[-2]), 0)
                 continue  # still at it
@@ -116,6 +157,13 @@ def backfill(data):
         tidy(data)
     if not wanted():
         return False
+    if TUNE not in _failed and not fresh(data, TUNE, os.path.join(data, "converted", TUNE + ".mp4")):  # (for tuning the delay)
+        try:
+            tuning(data, gentle=True)
+            return True
+        except OSError as e:
+            print("tuning clip: %s" % e, file=sys.stderr, flush=True)
+            _failed.add(TUNE)
     for f in db.rows("SELECT id, play_path FROM files WHERE role='video' AND status IN ('ok','converted') AND play_path IS NOT NULL ORDER BY rel_path"):
         src = os.path.join(data, *f["play_path"].split("/"))
         if f["id"] not in _failed and os.path.isfile(src) and not fresh(data, f["id"], src):

@@ -506,20 +506,23 @@ class Session(threading.Thread):
         self.note = why
         self._quieten(False)
 
-    def measure(self):
+    def measure(self, how="clicks"):
         """Plays the measuring clip: the TV clicks low on every whole second, the speaker high on every half second, both
         heard at once; the phone works out how far apart they are (cast.js) and sends the delay."""
         if not self.speaker:
             raise Refused("Choose the speaker first.")
-        video, _ = sound.measuring(self.agent.data)
+        tune = how == "tune"  # (by eye and ear: hits on the TV, their sound on the speaker alone)
+        video, _ = sound.tuning(self.agent.data) if tune else sound.measuring(self.agent.data)
         with self.lock:
             if self.v and self.v["item"] != MEASURE:
                 self.back = (self.v["item"], self.position())
-            self.measuring = True
-            self._show({"item": MEASURE, "file": "measure4", "title": "Measuring the sound", "label": "Clicks from the TV and the speaker",
-                        "path": video, "mime": "video/mp4", "stamp": stamp(video), "duration": sound.CLIP, "subs": [], "sub": None,
+            self.measuring = not tune
+            self._show({"item": MEASURE, "file": sound.TUNE if tune else "measure4", "title": "Tuning the sound" if tune else "Measuring the sound",
+                        "label": "Each hit with its sound" if tune else "Clicks from the TV and the speaker",
+                        "path": video, "mime": "video/mp4", "stamp": stamp(video), "duration": sound.TUNE_CLIP if tune else sound.CLIP, "subs": [], "sub": None,
                         "poster": None, "art": None, "next": None, "position": 0, "watched": False}, 0)
-            self._quieten(False)
+            if not tune:
+                self._quieten(False)
 
     def measured(self):
         """Back to what played before the measuring, where it was."""
@@ -827,6 +830,8 @@ class Session(threading.Thread):
             self._media("EDIT_TRACKS_INFO", activeTrackIds=want, textTrackStyle=TEXT_STYLE)  # chosen while it was starting
 
     def _finished(self):
+        if self.v["item"] == MEASURE and self.v["file"] == sound.TUNE:  # (still tuning: from the start again)
+            return self.measure("tune")
         if self.v["item"] == MEASURE:  # (the clip ran out before the phone was done: back to the episode all the same)
             print("the measuring clip ran out", flush=True)
             return self.measured()
@@ -1388,7 +1393,7 @@ class Agent:
                         raise Refused("Nothing is playing on a Chromecast.")
                     s.unattended, s.touched = 0, time.monotonic()
                     {"play": s.play, "pause": s.pause, "next": s.next, "stop": s.video_over, "seek": lambda: s.seek(q.get("position")),
-                     "volume": lambda: s.set_volume(q.get("level"), q.get("muted")), "subs": lambda: s.set_subs(q.get("lang")), "sound": lambda: self.sound(s, q), "measure": s.measure, "measured": s.measured,
+                     "volume": lambda: s.set_volume(q.get("level"), q.get("muted")), "subs": lambda: s.set_subs(q.get("lang")), "sound": lambda: self.sound(s, q), "measure": s.measure, "measured": s.measured, "tune": lambda: s.measure("tune"),
                      "listen": lambda: s.listen(True), "listened": lambda: s.listen(False, q.get("d"))}[do]()
             return self.status()
         except Refused as e:

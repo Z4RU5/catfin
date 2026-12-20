@@ -211,23 +211,55 @@ window.Cast = (() => {
         box.innerHTML = '<ul class="choices plain">' + row('', 'The TV itself') + list.map((d) => row(d.id, d.name, d.model !== d.name ? d.model : '')).join('') + '</ul>' +
           (on ? '<div class="delay"><p>' + (s.sound.state === 'making' ? 'Preparing the sound for ' + Catfin.esc(s.sound.name) + '… The TV plays it meanwhile.' :
             'The speaker plays <b>' + (s.sound.delay / 1000).toFixed(2) + ' s</b> ahead, for the time it takes to be heard.') + '</p>' +
-            '<div class="sheet-btns"><button class="btn main" data-a="measure">' + I('volume') + 'Measure with this phone</button></div>' +
-            '<div class="sheet-btns"><button class="btn" data-d="-20">Sound earlier</button><button class="btn" data-d="20">Sound later</button></div></div>' : '') +
+            '<div class="sheet-btns"><button class="btn main" data-a="tune">' + I('volume') + 'Tune it by watching</button></div></div>' : '') +
           '<div class="sheet-btns"><button class="btn" data-a="no">Done</button></div>';
         box.querySelectorAll('[data-id]').forEach((b) => b.addEventListener('click', async () => {
           try { await send('sound', { device: b.dataset.id || null }); } catch (e) { Catfin.toast(Catfin.esc(e.message)); }
           look();
         }));
-        box.querySelectorAll('[data-d]').forEach((b) => b.addEventListener('click', async () => {
-          try { await send('sound', { delay: s.sound.delay - Number(b.dataset.d) }); } catch (e) { Catfin.toast(Catfin.esc(e.message)); }
-          look();
-        }));
         box.querySelector('[data-a=no]').addEventListener('click', () => close(null));
-        const m = box.querySelector('[data-a=measure]');
-        if (m) m.addEventListener('click', () => measure(box).then(look));
+        const m = box.querySelector('[data-a=tune]');
+        if (m) m.addEventListener('click', () => { close(null); tune(); });
       };
       look();
     });
+  }
+
+  // ---------- tuning by eye and ear: the TV shows things hitting each other, the speaker plays the hits; the buttons move
+  // the sound until each lands with its picture. Kept for this TV and speaker (the server stores it at once).
+  async function tune() {
+    if (!s || !s.sound) {
+      Catfin.toast(s ? 'Choose a speaker for the sound first: the cast button, then “Sound on …”.' : 'Play something on the TV with its sound on the speaker first. The tuning clip plays there, then it goes back.', 7000);
+      return;
+    }
+    try { await send('tune'); } catch (e) { Catfin.toast(Catfin.esc(e.message)); return; }
+    const was = s.sound.delay;
+    await Catfin.sheet('Tune the sound', (box, close) => {
+      const now = () => {
+        const by = s.sound.delay - was;
+        return s.item !== 'measure' || s.state !== 'playing' ? 'Starting…' : 'Sound set ' + (s.sound.delay / 1000).toFixed(2) + ' s ahead' + (by ? ' (' + (by > 0 ? '+' : '') + by + ' ms)' : '');
+      };
+      const paint = () => {
+        if (!s || !s.sound) return close(null);
+        const by = s.sound.delay - was;
+        box.innerHTML = '<p>Watch the TV and listen to ' + Catfin.esc(s.sound.name) + '. Each hit should sound exactly when it flashes. The scenes change every 8 seconds, so try a few.</p>' +
+          '<p class="tune-now">' + now() + '</p>' +
+          '<div class="sheet-btns"><button class="btn" data-d="50">Sound earlier ++</button><button class="btn" data-d="10">Sound earlier</button></div>' +
+          '<div class="sheet-btns"><button class="btn" data-d="-10">Sound later</button><button class="btn" data-d="-50">Sound later ++</button></div>' +
+          '<div class="sheet-btns">' + (by ? '<button class="btn" data-a="undo">Undo</button>' : '') + '<button class="btn main" data-a="done">Done</button></div>';
+        box.querySelectorAll('[data-d]').forEach((b) => b.addEventListener('click', async () => {
+          try { await send('sound', { delay: s.sound.delay + Number(b.dataset.d) }); } catch (e) { Catfin.toast(Catfin.esc(e.message)); }
+          paint();
+        }));
+        const u = box.querySelector('[data-a=undo]');
+        if (u) u.addEventListener('click', async () => { try { await send('sound', { delay: was }); } catch (e) { Catfin.toast(Catfin.esc(e.message)); } paint(); });
+        box.querySelector('[data-a=done]').addEventListener('click', () => close(null));
+      };
+      paint();
+      const t = setInterval(() => { if (!box.isConnected) return clearInterval(t); refresh().then(() => { const p = box.querySelector('.tune-now'); if (!s || !s.sound) close(null); else if (p) p.textContent = now(); }); }, 2000);
+    });
+    try { await send('measured'); } catch (_) { /* nothing was playing any more */ }
+    if (s && s.sound && s.sound.delay !== was) Catfin.toast('Kept for ' + Catfin.esc(s.device.name) + ' and ' + Catfin.esc(s.sound.name) + '.', 4000);
   }
 
   // ---------- measuring how much later the speaker is heard
@@ -306,10 +338,11 @@ window.Cast = (() => {
       return;
     }
     say('Starting… Allow the microphone if asked.');
+    let was = null;
     try {
       (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach((t) => t.stop());  // (asks now, not in the middle)
       await send('measure');
-      const was = s && s.sound ? s.sound.delay : 0;  // ms: kept if the rounds don't agree
+      was = s && s.sound ? s.sound.delay : 0;  // ms: kept if the rounds don't agree
       const found = [];  // per round: the delay (ms) that would put the speaker exactly with the TV
       const pause = (ms) => new Promise((r) => setTimeout(r, ms));
       let done = null, again = 0;
@@ -349,6 +382,7 @@ window.Cast = (() => {
       Catfin.toast(Math.abs(by) <= 15 ? 'Measured: it was already right.' : 'Measured: ' + Catfin.esc(s && s.sound ? s.sound.name : 'the speaker') + ' was ' + Math.abs(by) + ' ms ' +
         (by > 0 ? 'late' : 'early') + '. Two checks agreed, and it’s set now.', 8000);
     } catch (e) {
+      try { if (typeof was === 'number') await send('sound', { delay: was }); } catch (_) { /* gone */ }
       try { await send('measured'); } catch (_) { /* nothing was playing any more */ }
       Catfin.toast(Catfin.esc(e && e.name === 'NotAllowedError' ? 'The microphone wasn’t allowed.' : e.message), 7000);
     }
@@ -509,5 +543,5 @@ window.Cast = (() => {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   window.addEventListener('load', () => { document.getElementById('casttop').addEventListener('click', button); refresh(); });
 
-  return { apart, refresh, send, load, video, choose, leave, setVolume, louder, disconnect, remote, browsing: () => browsing, menu: ours, ready: () => !!s || (available && !!connected()), session: () => s, available: () => available, onChange: (fn) => { listener = fn; } };
+  return { apart, tune, refresh, send, load, video, choose, leave, setVolume, louder, disconnect, remote, browsing: () => browsing, menu: ours, ready: () => !!s || (available && !!connected()), session: () => s, available: () => available, onChange: (fn) => { listener = fn; } };
 })();
