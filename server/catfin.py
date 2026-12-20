@@ -278,7 +278,7 @@ class Handler(BaseHTTPRequestHandler):
                 logs.append(CONF["data"], "stalls.jsonl", logs.stall_record(body, self.peer()))
                 return self.api({"ok": True})
             if path == "/api/cast" and (iid is None or isinstance(iid, str) and ID.match(iid)):  # its remote control
-                return self.api(cast.ask({k: body.get(k) for k in ("do", "item", "device", "position", "level", "muted", "lang", "delay", "key", "from", "no", "took", "d", "menu")}))
+                return self.api(cast.ask({k: body.get(k) for k in ("do", "item", "device", "position", "level", "muted", "lang", "key", "from", "no", "took", "menu")}))
             if not isinstance(iid, str) or not ID.match(iid):
                 return self.api({"error": "bad item"}, 400)
             if season is not None and (not isinstance(season, int) or not 0 <= season < 1000):

@@ -546,13 +546,3 @@ body.casting:not(.playing) .toast { bottom: calc(142px + env(safe-area-inset-bot
 @media (max-height: 560px) { .remote { flex-flow: row wrap; justify-content: space-evenly; padding-top: 4px; } .remote .head { flex-basis: 100%; max-width: none; } .remote .pad { width: 56vh; height: 56vh; } .remote .keys { width: 260px; } .remote .vol { width: 220px; } }
 .cast-wait { display: flex; align-items: center; gap: 12px; }
 .cast-wait .dot { width: 18px; height: 18px; border-radius: 50%; border: 2px solid #ffffff30; border-top-color: #fff; animation: spin .9s linear infinite; flex: none; }
-/* tuning the sound on a speaker (cast.js) */
-.tune-help { color: var(--dim); font-size: 14px; line-height: 1.45; }
-.tune-now { text-align: center; margin: 18px 0 14px; }
-.tune-now b { display: block; font-size: 44px; font-weight: 750; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
-.tune-now small { display: block; color: var(--dim); font-size: 13px; min-height: 1.4em; margin-top: 2px; }
-.tune-keys { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-.tune-keys .btn { flex-direction: column; gap: 0; height: 62px; padding: 0 4px; white-space: normal; }
-.tune-keys .btn b { font-size: 16px; }
-.tune-keys .btn small { font-size: 12px; font-weight: 550; color: var(--dim); }
-.tune-keys .btn:disabled { opacity: .4; }

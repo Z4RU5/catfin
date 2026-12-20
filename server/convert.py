@@ -18,7 +18,6 @@ import time
 
 import db
 import probe
-import sound
 
 _wake = threading.Event()
 
@@ -251,11 +250,6 @@ def work(data):
             time.sleep(10)  # the database was busy for over a minute: look again, never stop the worker
             continue
         if not f:
-            try:
-                if sound.backfill(data):  # (with a speaker paired: the sound alone, so a cast never waits for it)
-                    continue
-            except sqlite3.Error:
-                pass
             _wake.wait(30)  # the import is another process: it can't wake this one, so look again soon
             _wake.clear()
             continue

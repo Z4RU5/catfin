@@ -751,12 +751,12 @@ window.Player = (() => {
     const t = window.Cast.session();
     if (!root || !casting || !t) return;
     const busy = t.state === 'loading' || t.state === 'buffering';
-    const want = [busy, t.state, video.paused, t.muted, t.subs, t.subs_label, t.sound && t.sound.name, t.sound && t.sound.state].join();
+    const want = [busy, t.state, video.paused, t.muted, t.subs, t.subs_label].join();
     if (want !== castPainted) {  // (only what changed: a button redrawn under a finger loses the tap)
       castPainted = want;
       paintPlay();
       root.querySelector('.spinner').hidden = !busy;
-      root.querySelector('.where').innerHTML = '<small>' + (t.state === 'loading' ? 'Starting on' : t.state === 'paused' ? 'Paused on' : 'Playing on') + '</small>' + Catfin.esc(t.device.name) + (t.sound ? ' <small>· sound on ' + Catfin.esc(t.sound.name) + (t.sound.state === 'making' || t.sound.state === 'loading' ? ' (preparing…)' : '') + '</small>' : '');
+      root.querySelector('.where').innerHTML = '<small>' + (t.state === 'loading' ? 'Starting on' : t.state === 'paused' ? 'Paused on' : 'Playing on') + '</small>' + Catfin.esc(t.device.name);
       root.querySelector('.vol [data-act=mute]').innerHTML = I(t.muted ? 'mute' : 'volume');
       video.textTracks.forEach((x) => { x.mode = t.subs && sameLang(x.language, t.subs) && x.label === t.subs_label ? 'showing' : 'disabled'; });
       paintCc();
@@ -769,7 +769,6 @@ window.Player = (() => {
   window.Cast.onChange((t, ended) => {
     if (!root || !casting || moving) return;
     if (ended) return window.Cast.menu() ? toMenu() : tvStopped(ended.why);
-    if (t.item === 'measure') return;  // (the speaker's delay being measured: the episode comes back after it)
     if (t.item !== item.id) {  // the TV went on to the next episode
       moving = true;
       return Catfin.closeLayers().then(() => {
