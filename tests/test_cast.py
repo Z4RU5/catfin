@@ -613,9 +613,10 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
             return out
         self.made = made
         self.ready = True  # has "Get ready" made the sound file already
+        self.speed = getattr(self, "speed", True)  # (speed changes are off on real speakers; the tests of them keep them on)
         for p in (mock.patch.object(catfin_cast.Speaker, "make", staticmethod(make)), mock.patch.object(catfin_cast, "SYNC_EVERY", 0.2),
                   mock.patch.object(catfin_cast.Speaker, "made", staticmethod(lambda data, v: self.ready)),
-                  mock.patch.object(catfin_cast, "SETTLE", 0.5)):
+                  mock.patch.object(catfin_cast, "SETTLE", 0.5), mock.patch.object(catfin_cast, "USE_SPEED", self.speed)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -658,9 +659,9 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         self.together(position=0)
         with self.nest.lock:
             self.nest._at(self.nest.position() + 0.5, "PLAYING")  # half a second ahead
-        self.assertTrue(wait(lambda: self.nest.heard.count("SEEK") >= 2, 15))
-        self.assertTrue(self.close_and_stays(0.06, 15))  # (the first jump falls 0.1 s short: the second one, learned from it, doesn't)
-        self.assertGreater(self.agent.session.speaker.lag, 0.25)  # it learned that a jump costs about 0.4 s
+        self.assertTrue(wait(lambda: self.nest.heard.count("SEEK") >= 1, 15))
+        self.assertTrue(self.close_and_stays(0.15, 15))  # (the first jump falls 0.1 s short: close enough not to jump again)
+        self.assertTrue(wait(lambda: self.agent.session.speaker.lag > 0.35, 5))  # it learned that a jump costs about 0.4 s
 
     def test_one_odd_answer_doesnt_make_it_jump(self):
         self.together(position=0)
@@ -870,6 +871,42 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         self.ask("measured")
         self.assertTrue(wait(lambda: self.agent.session.over and self.tv.app is None and self.nest.app is None, 10))
         self.assertEqual(json.loads(db.get_meta("cast_sound"))["tv"]["delays"]["nest"], 0.06)
+
+    def test_without_speeds_small_gaps_are_left_alone_bigger_ones_jump(self):
+        with mock.patch.object(catfin_cast, "USE_SPEED", False):
+            self.together(position=0)
+        self.assertTrue(self.close_and_stays(0.06))
+        heard = len(self.nest.heard)
+        with self.nest.lock:
+            self.nest._at(self.nest.position() + 0.1, "PLAYING")
+        hold_on(3)
+        self.assertEqual([h for h in self.nest.heard[heard:] if h in ("SEEK", "SET_PLAYBACK_RATE")], [])
+        with self.nest.lock:
+            self.nest._at(self.nest.position() + 0.3, "PLAYING")
+        self.assertTrue(wait(lambda: "SEEK" in self.nest.heard[heard:], 8))
+        self.assertNotIn("SET_PLAYBACK_RATE", self.nest.heard[heard:])
+
+    def test_tuning_moves_nothing_underneath_and_a_tap_starts_both_together(self):
+        video = os.path.join(self.data, "converted", "tune1.mp4")
+        with open(video, "wb") as f:
+            f.write(b"t" * 4000)
+        with mock.patch.object(catfin_cast, "USE_SPEED", False):
+            self.together(position=100)
+        with mock.patch.object(catfin_cast.sound, "tuning", lambda data: (video, None)):
+            self.ask("tune")
+            self.assertTrue(wait(lambda: self.ask("status")["item"] == "measure" and self.tv.media["metadata"]["title"].startswith("Tuning") and
+                                 self.nest.state == "PLAYING" and self.tv.state == "PLAYING"))
+            hold_on(1)
+            heard = len(self.nest.heard)
+            with self.nest.lock:
+                self.nest._at(self.nest.position() + 0.5, "PLAYING")  # off: left as it is while he listens
+            hold_on(3)
+            self.assertEqual([h for h in self.nest.heard[heard:] if h in ("SEEK", "SET_PLAYBACK_RATE", "LOAD")], [])
+            loads = self.tv.heard.count("LOAD")
+            self.ask("sound", delay=-200)  # a tap: both again from where the picture is, together, with the new delay
+            self.assertTrue(wait(lambda: self.tv.heard.count("LOAD") > loads and self.tv.state == "PLAYING" and self.nest.state == "PLAYING" and
+                                 abs(self.nest.position() - self.tv.position() + 0.2) < 0.06, 10), (self.nest.position(), self.tv.position()))
+            self.assertGreater(self.tv.position(), 3)  # (from where it was, not from the start)
 
     def test_the_clip_running_out_goes_back_to_the_episode(self):
         self.together(position=100)

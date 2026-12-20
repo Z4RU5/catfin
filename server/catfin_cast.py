@@ -495,6 +495,15 @@ class Session(threading.Thread):
                 self.hold, self.hold_since, self.autoplay = True, time.monotonic(), False
             self.speaker.prepare(self.v)  # (else the picture plays on with its own sound until the speaker joins in)
 
+    def tuning(self):
+        return bool(self.v) and self.v["item"] == MEASURE and self.v["file"] == sound.TUNE
+
+    def together_again(self):
+        """Both stop and start again from where the picture is, together (as a video starts): the only way to place the
+        speaker exactly, as a jump lands only about where it should."""
+        with self.lock:
+            self._show(self.v, self.position())
+
     def set_delay(self, seconds):
         """A new delay moves the speaker's sound by exactly the difference, by a short change of its speed (no jump: a
         jump is silent for a moment and lands only about where it should), so each tap of the tuning is heard as it is."""
@@ -502,7 +511,9 @@ class Session(threading.Thread):
             new = max(-2.0, min(2.0, float(seconds)))
             by, self.delay = new - self.delay, new
             k = self.speaker
-            if k and k.ready() and self.phase == "playing" and k.phase == "playing":
+            if k and self.tuning() and self.phase in ("playing", "loading"):
+                self.together_again()  # (the tap is heard exactly as it is)
+            elif k and k.ready() and self.phase == "playing" and k.phase == "playing":
                 k.shift(by, time.monotonic())
 
     def _sound_back(self, why=None):
@@ -872,6 +883,8 @@ CLOSE_ENOUGH = 0.04  # seconds apart that are left alone
 SAMPLES = 3          # looks in a row that must agree before anything is corrected (one look can be off by a slow answer)
 NUDGE = 0.05         # the speaker plays 5 % faster or slower to catch up; its player keeps the pitch
 NUDGE_UP_TO = 1.0    # seconds apart that are caught up that way; more is a jump
+USE_SPEED = False    # a Nest Mini moved further off with every change of speed (20 Dec): speakers are only ever jumped
+JUMP_OVER = 0.15     # without speed changes: seconds apart before a jump is worth its moment of silence
 JUMP_NOW = 2.0       # seconds apart that are jumped at once (a seek, a stall)
 SETTLE = 2.5         # seconds after a correction before the next look counts
 GO_WITHIN = 10       # seconds after a start together in which a TV that stays paused is told to play again
@@ -905,7 +918,8 @@ class Speaker(threading.Thread):
         self.item = self.path = self.at = None  # the sound wanted, the file once made, its address
         self.media = self.load_id = self.rate_id = None
         self.phase, self.pos, self.pos_t, self.rate = "making", 0.0, time.monotonic(), 1.0
-        self.can_nudge, self.nudge_until, self.lag, self.jumped = True, 0, 0.3, False
+        self.can_nudge, self.nudge_until, self.lag, self.jumped = USE_SPEED, 0, 0.3, False
+        self.rejoined = []  # when the tuning clip was started again on both to bring them together (not too often)
         self.samples, self.settle_until, self.moved, self.noted = [], 0, 0, 0.0
         self.answers, self.compared = 0, None  # statuses with a time from the speaker; the pair of answers compared last
         self.steady_since = None  # since when the two have stayed in step without a correction (for measuring)
@@ -1064,6 +1078,13 @@ class Speaker(threading.Thread):
             return
         if self.phase == "buffering" and now < self.settle_until + 8 or self.phase != "playing" and now < self.settle_until:
             return  # (on its way)
+        if s.tuning():  # tuning by ear: nothing is moved underneath; if one stalled, both start again together, as at first
+            if self.phase != "playing" and now >= self.settle_until + 3:
+                self.rejoined = [t for t in self.rejoined if now - t < 60] + [now]
+                if len(self.rejoined) <= 4:
+                    print("sound: the tuning clip again on both, together (the %s)" % ("speaker stalled" if self.phase != "playing" else "TV stalled"), flush=True)
+                    s.together_again()
+            return
         if self.phase != "playing":  # the picture goes on (after a pause, a jump, a stall): the sound joins it where it is now
             self.seek(s.target(), then_play=True, why="joining the picture; the speaker was %s" % self.phase)
             self.phase = "buffering"
@@ -1092,7 +1113,7 @@ class Speaker(threading.Thread):
         if len(self.samples) < SAMPLES:
             return
         off = sorted(self.samples)[SAMPLES // 2]
-        if abs(off) <= CLOSE_ENOUGH:
+        if abs(off) <= (CLOSE_ENOUGH if self.can_nudge else JUMP_OVER):
             self.steady_since = self.steady_since or now
             return
         self.steady_since = None

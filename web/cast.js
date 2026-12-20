@@ -239,13 +239,13 @@ window.Cast = (() => {
     const where = s ? s.device : tv;
     try { await send('tune', { device: where.id }); } catch (e) { Catfin.toast(Catfin.esc(e instanceof Catfin.NoNetwork ? 'No connection to ' + Catfin.host() + '.' : e.message), 7000); return; }
     let was = null, seen = false;  // was: the delay before (ms), once the speaker is there
-    let want = null, last = 0, chain = Promise.resolve();  // want: the delay asked for (ms), shown at once; last: the last tap
+    let want = null, last = 0, chain = Promise.resolve(), soon = null;  // want: the delay asked for (ms), shown at once; last: the last tap
     const on = () => s && s.item === 'measure' && s.sound;
     const said = (ms) => ms === 0 ? 'with the picture' : Math.abs(ms) + ' ms ' + (ms > 0 ? 'earlier' : 'later');
     await Catfin.sheet('Tune the sound', (box, close) => {
       const ms = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v) + ' ms';
       box.innerHTML = '<div class="tune">' +
-        '<p class="tune-help">Watch the hits on ' + Catfin.esc(where.name) + ' and listen. Sound comes after the flash: tap <b>earlier</b>. Sound comes before it: tap <b>later</b>.</p>' +
+        '<p class="tune-help">Watch the hits on ' + Catfin.esc(where.name) + ' and listen. Each change starts the clip again on both for a second, so it’s exact. Sound comes after the flash: tap <b>earlier</b>. Sound comes before it: tap <b>later</b>.</p>' +
         '<div class="tune-now"><b></b><small></small></div>' +
         '<div class="tune-keys">' + [-50, -10, 10, 50].map((d) => '<button class="btn" data-d="' + d + '"><b>' + Math.abs(d) + ' ms</b><small>' + (d > 0 ? 'earlier' : 'later') + '</small></button>').join('') + '</div>' +
         '<div class="sheet-btns"><button class="btn" data-a="undo" hidden></button><button class="btn main" data-a="done">Done</button></div></div>';
@@ -255,8 +255,8 @@ window.Cast = (() => {
         if (on() && was === null) { was = s.sound.delay; want = was; }
         const ready = on() && s.state === 'playing' && s.sound.state === 'playing';
         big.textContent = want === null ? '…' : ms(want);
-        note.textContent = !ready ? 'Starting on ' + where.name + '…' : s.sound.moving ? 'Moving the sound ' + said(last) + '…' : last ? 'Moved ' + said(last) + '. Listen to a few hits.' : want < 0 ? 'The sound is held back this much' : want > 0 ? 'The sound is sent this much ahead' : 'No offset';
-        keys.forEach((b) => { b.disabled = !ready; });
+        note.textContent = !ready ? (seen && last ? 'Starting both again, ' + said(last) + '…' : 'Starting on ' + where.name + '…') : last ? 'Moved ' + said(last) + '. Listen to a few hits.' : want < 0 ? 'The sound is held back this much' : want > 0 ? 'The sound is sent this much ahead' : 'No offset';
+        keys.forEach((b) => { b.disabled = !on(); });
         undo.hidden = want === null || want === was;
         if (!undo.hidden) undo.textContent = 'Back to ' + ms(was);
       };
@@ -264,11 +264,17 @@ window.Cast = (() => {
       undo.addEventListener('click', () => move(was, was - want));
       box.querySelector('[data-a=done]').addEventListener('click', () => close(null));
       // each tap goes to the server at once, one after another (never two at a time), and shows straight away
+      // taps in quick succession add up and go together: each change starts the clip again on both, together (a second or two)
       const move = (to, by) => {
         if (want === null) return;
-        want = to; last = by;
+        last = want === to ? 0 : (soon ? last : 0) + by;
+        want = to;
         paint();
-        chain = chain.then(() => send('sound', { delay: to })).catch((e) => Catfin.toast(Catfin.esc(e.message))).then(() => { if (box.isConnected) paint(); });
+        clearTimeout(soon);
+        soon = setTimeout(() => {
+          soon = null;
+          chain = chain.then(() => send('sound', { delay: want })).catch((e) => Catfin.toast(Catfin.esc(e.message))).then(() => { if (box.isConnected) paint(); });
+        }, 700);
       };
       paint();
       const started = performance.now();
@@ -280,6 +286,7 @@ window.Cast = (() => {
         });
       }, 1000);
     });
+    await new Promise((r) => setTimeout(r, soon ? 750 : 0));  // (a tap still waiting goes first)
     await chain;
     const end = on() ? { delay: s.sound.delay, name: s.sound.name } : null;
     try { if (on()) await send('measured'); } catch (_) { /* nothing was playing any more */ }
