@@ -894,6 +894,8 @@ SAMPLES = 3          # looks in a row that must agree before anything is correct
 NUDGE = 0.05         # the speaker plays 5 % faster or slower to catch up; its player keeps the pitch
 NUDGE_UP_TO = 1.0    # seconds apart that are caught up that way; more is a jump
 USE_SPEED = False    # a Nest Mini moved further off with every change of speed (20 Dec): speakers are only ever jumped
+CORRECT = False      # a Nest Mini didn't follow jumps under a second (20 Dec): the two are never corrected by what they
+                     # report, only started again together after a pause, a jump or a stall (as at the start, and as tuned)
 JUMP_OVER = 0.15     # without speed changes: seconds apart before a jump is worth its moment of silence
 JUMP_NOW = 2.0       # seconds apart that are jumped at once (a seek, a stall)
 SETTLE = 2.5         # seconds after a correction before the next look counts
@@ -1092,11 +1094,11 @@ class Speaker(threading.Thread):
             return
         if self.phase == "buffering" and now < self.settle_until + 8 or self.phase != "playing" and now < self.settle_until:
             return  # (on its way)
-        if s.tuning():  # tuning by ear: nothing is moved underneath; if one stalled, both start again together, as at first
+        if s.tuning() or not CORRECT:  # nothing is moved underneath; if one stalled, both start again together, as at first
             if self.phase != "playing" and now >= self.settle_until + 3:
                 self.rejoined = [t for t in self.rejoined if now - t < 60] + [now]
                 if len(self.rejoined) <= 3:
-                    print("sound: the tuning clip again on both, together (the sound wasn't playing)", flush=True)
+                    print("sound: both again together from %.1f s (the sound wasn't playing)" % s.position(), flush=True)
                     s.together_again()
                     return
             else:

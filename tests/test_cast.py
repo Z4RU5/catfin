@@ -616,7 +616,8 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         self.speed = getattr(self, "speed", True)  # (speed changes are off on real speakers; the tests of them keep them on)
         for p in (mock.patch.object(catfin_cast.Speaker, "make", staticmethod(make)), mock.patch.object(catfin_cast, "SYNC_EVERY", 0.2),
                   mock.patch.object(catfin_cast.Speaker, "made", staticmethod(lambda data, v: self.ready)),
-                  mock.patch.object(catfin_cast, "SETTLE", 0.5), mock.patch.object(catfin_cast, "USE_SPEED", self.speed)):
+                  mock.patch.object(catfin_cast, "SETTLE", 0.5), mock.patch.object(catfin_cast, "USE_SPEED", self.speed),
+                  mock.patch.object(catfin_cast, "CORRECT", True)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -633,7 +634,7 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         self.ask("sound", device="nest")  # (straight after: still the start of the video)
         self.assertTrue(wait(lambda: self.ask("status")["state"] == "playing" and self.nest.state == "PLAYING", 10), self.agent.handle({"do": "status"}))
         if settled:  # (how the two stand after the start is kept: a test moves one only after that was looked at)
-            self.assertTrue(wait(lambda: self.agent.session.speaker is None or self.agent.session.speaker.base is not None, 10))
+            self.assertTrue(wait(lambda: self.agent.session.speaker is None or self.agent.session.speaker.base is not None or not catfin_cast.CORRECT, 10))
 
     def test_both_start_at_the_same_second_and_the_tv_is_quiet(self):
         db.run("INSERT INTO state (user, item_id, position, duration, updated_at) VALUES ('me', ?, 200, 600, 1)", (self.iid(1),))
@@ -916,6 +917,23 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
             base = self.agent.session.speaker.base
             self.assertTrue(wait(lambda: "SEEK" in self.nest.heard[heard:], 8))
             self.assertTrue(wait(lambda: abs(self.apart() - base) < 0.15, 8), (self.apart(), base))
+
+    def test_without_corrections_a_stall_or_a_pause_starts_both_again_together(self):
+        self.nest.seek_cost = 0.4
+        with mock.patch.object(catfin_cast, "USE_SPEED", False), mock.patch.object(catfin_cast, "CORRECT", False):
+            self.together(position=0)
+            heard = len(self.nest.heard)
+            with self.nest.lock:
+                self.nest._at(self.nest.position() + 0.5, "PLAYING")  # what it says is left alone
+            hold_on(3)
+            self.assertEqual([h for h in self.nest.heard[heard:] if h in ("SEEK", "SET_PLAYBACK_RATE", "LOAD")], [])
+            loads = self.tv.heard.count("LOAD")
+            self.ask("pause")
+            self.assertTrue(wait(lambda: self.nest.state == "PAUSED"))
+            self.ask("play")
+            self.assertTrue(wait(lambda: self.tv.heard.count("LOAD") > loads and self.tv.state == "PLAYING" and self.nest.state == "PLAYING" and
+                                 abs(self.apart()) < 0.25, 15), (self.apart(), self.nest.heard[heard:]))
+            self.assertNotIn("SEEK", [h for h in self.nest.heard[heard:]][-3:])
 
     def test_without_speeds_small_gaps_are_left_alone_bigger_ones_jump(self):
         with mock.patch.object(catfin_cast, "USE_SPEED", False):
