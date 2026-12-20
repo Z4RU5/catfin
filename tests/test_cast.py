@@ -791,6 +791,13 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         self.assertGreater(self.ask("status")["sound"]["heard"], 250)  # (what it said meanwhile, for the phone; 500 once its word was in)
         self.assertTrue(wait(lambda: len(self.nest.heard) > heard, 5))
 
+    def test_steady_only_while_in_step_by_themselves(self):
+        self.together(position=0)
+        self.assertTrue(wait(lambda: self.ask("status")["sound"]["steady"] > 0, 15))  # (in step: the phone may listen)
+        with self.nest.lock:
+            self.nest._at(self.nest.position() + 0.5, "PLAYING")  # drifted: not steady until it's caught up
+        self.assertTrue(wait(lambda: self.ask("status")["sound"]["steady"] == 0, 10))
+
     def test_the_clip_running_out_goes_back_to_the_episode(self):
         self.together(position=100)
         video = os.path.join(self.data, "converted", "measure4.mp4")

@@ -399,7 +399,7 @@ class Session(threading.Thread):
                     "subs_label": on["label"] if on else None, "note": self.note,
                     "sound": {"id": k.device["id"], "name": k.device["name"], "state": k.phase, "delay": round(self.delay * 1000),
                               "apart": round((k.position() - self.target()) * 1000) if k.ready() and self.phase == "playing" else None,
-                              "heard": self.mean_heard()} if k else None}
+                              "heard": self.mean_heard(), "steady": k.steady()} if k else None}
 
     # --- talking to it
     def _send(self, dest, ns, **body):
@@ -530,7 +530,7 @@ class Session(threading.Thread):
             elif self.v and self.v["item"] == MEASURE:
                 self.video_over()
 
-    def listen(self, on):
+    def listen(self, on, d=None):
         """The phone listens now (on) or is done: meanwhile the speaker is left as it is, as a correction would be heard,
         and how far apart the two say they are is noted (self.heard): the phone's answer is on top of that."""
         with self.lock:
@@ -542,7 +542,9 @@ class Session(threading.Thread):
                 self.heard = []
             self.still = bool(on) and self.measuring
             if not on and self.heard:
-                print("while the phone listened the two said they were %d ms apart (%d looks)" % (self.mean_heard(), len(self.heard)), flush=True)
+                print("while the phone listened the two said they were %d ms apart (%d looks, %d to %d ms); the phone heard the speaker %s ms later" %
+                      (self.mean_heard(), len(self.heard), min(self.heard) * 1000, max(self.heard) * 1000,
+                       "?" if not isinstance(d, (int, float)) else "%d" % d), flush=True)
 
     def mean_heard(self):
         return round(sum(self.heard) / len(self.heard) * 1000) if self.heard else None
@@ -885,6 +887,7 @@ class Speaker(threading.Thread):
         self.phase, self.pos, self.pos_t, self.rate = "making", 0.0, time.monotonic(), 1.0
         self.can_nudge, self.nudge_until, self.lag, self.jumped = True, 0, 0.3, False
         self.samples, self.settle_until, self.moved, self.noted = [], 0, 0, 0.0
+        self.steady_since = None  # since when the two have stayed in step without a correction (for measuring)
 
     # --- what it plays
     def prepare(self, v):
@@ -965,10 +968,12 @@ class Speaker(threading.Thread):
         self._media("SEEK", currentTime=to, **({"resumeState": "PLAYBACK_START"} if then_play else {}))
         self.pos, self.pos_t = to, time.monotonic()
         self.jumped, self.samples, self.settle_until = then_play, [], time.monotonic() + SETTLE
+        self.steady_since = None
 
     def set_rate(self, rate):
         now = time.monotonic()
         self.pos, self.pos_t, self.rate = self.position(now), now, rate
+        self.steady_since = None
         self.rate_id = self._media("SET_PLAYBACK_RATE", playbackRate=rate)
 
     def set_volume(self, level=None, muted=None):
@@ -980,6 +985,10 @@ class Speaker(threading.Thread):
         if muted is not None:
             self.muted = bool(muted)
             self._send(castv2.PLATFORM, castv2.NS_RECEIVER, type="SET_VOLUME", volume={"muted": self.muted})
+
+    def steady(self):
+        """For how many seconds the two have stayed in step by themselves (0: not now)."""
+        return round(time.monotonic() - self.steady_since, 1) if self.steady_since and self.phase == "playing" else 0
 
     def end(self, why=None):
         with self.lock:
@@ -999,6 +1008,7 @@ class Speaker(threading.Thread):
             self.nudge_until, self.settle_until = 0, now + SETTLE
             self.set_rate(1.0)
         if s.phase != "playing":
+            self.steady_since = None
             if self.phase == "playing":
                 self.pause()
             return
@@ -1026,7 +1036,9 @@ class Speaker(threading.Thread):
             return
         off = sorted(self.samples)[SAMPLES // 2]
         if abs(off) <= CLOSE_ENOUGH:
+            self.steady_since = self.steady_since or now
             return
+        self.steady_since = None
         if self.can_nudge and abs(off) <= NUDGE_UP_TO:
             self.samples = []
             self.set_rate(1 - NUDGE if off > 0 else 1 + NUDGE)
@@ -1377,7 +1389,7 @@ class Agent:
                     s.unattended, s.touched = 0, time.monotonic()
                     {"play": s.play, "pause": s.pause, "next": s.next, "stop": s.video_over, "seek": lambda: s.seek(q.get("position")),
                      "volume": lambda: s.set_volume(q.get("level"), q.get("muted")), "subs": lambda: s.set_subs(q.get("lang")), "sound": lambda: self.sound(s, q), "measure": s.measure, "measured": s.measured,
-                     "listen": lambda: s.listen(True), "listened": lambda: s.listen(False)}[do]()
+                     "listen": lambda: s.listen(True), "listened": lambda: s.listen(False, q.get("d"))}[do]()
             return self.status()
         except Refused as e:
             return {**self.status(), "error": str(e)}

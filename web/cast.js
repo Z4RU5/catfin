@@ -236,6 +236,7 @@ window.Cast = (() => {
   // sits; how far the high clicks are from 1.5 s after the low ones is what the speaker is late (or early), up to 1.5 s
   // either way. Twice: the second time only checks the first.
   const LOW = 1000, HIGH = 3000, EVERY = 3;
+  const ROUNDS = 5, STEADY = 4, AGREE = 40;  // checks at most; seconds in step before listening; ms two checks must agree within
   function goertzel(x, from, n, f, sr) {
     const w = 2 * Math.PI * f / sr, c = 2 * Math.cos(w);
     let a = 0, b = 0;
@@ -308,34 +309,45 @@ window.Cast = (() => {
     try {
       (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach((t) => t.stop());  // (asks now, not in the middle)
       await send('measure');
-      const results = [];
-      for (let round = 1; round <= 2; round++) {
-        say('Clicks from the TV and ' + Catfin.esc(s.sound.name) + '. Hold the phone where you sit and keep quiet…');
-        const end = performance.now() + 40e3;
-        while (!(s && s.item === 'measure' && s.state === 'playing' && s.sound && s.sound.state === 'playing')) {
-          if (!s || performance.now() > end) throw new Error('The clicks didn’t start.');
-          await new Promise((r) => setTimeout(r, 500));
+      const was = s && s.sound ? s.sound.delay : 0;  // ms: kept if the rounds don't agree
+      const found = [];  // per round: the delay (ms) that would put the speaker exactly with the TV
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      let done = null, again = 0;
+      for (let round = 1; round <= ROUNDS && done === null; round++) {
+        say('Clicks from the TV and ' + Catfin.esc(s.sound.name) + '. Hold the phone where you sit and keep quiet…' + (round > 1 ? ' (check ' + round + ')' : ''));
+        // the two must have stayed in step by themselves for a while: what is heard then is the speaker's own delay
+        const end = performance.now() + 60e3;
+        while (!(s && s.item === 'measure' && s.state === 'playing' && s.sound && s.sound.state === 'playing' && s.sound.steady >= STEADY)) {
+          if (!s || s.item !== 'measure' && performance.now() > end - 40e3) throw new Error('The clicks didn’t start.');
+          if (performance.now() > end) throw new Error('The TV and ' + Catfin.esc(s.sound ? s.sound.name : 'the speaker') + ' didn’t settle into step. Nothing was changed.');
+          await pause(500);
           await refresh();
         }
-        await new Promise((r) => setTimeout(r, 3000));  // (the server brings the two into step meanwhile)
+        if (s.position > s.duration - 30 && again++ < 3) { await send('measure'); round--; continue; }  // (the clip is nearly over: from the start)
         // left alone while it listens; the server notes how far apart the two say they are, and that is added to what is heard
+        const used = s.sound.delay;
         await send('listen');
         const { x, sr } = await listen(16);
-        await send('listened');
-        if (!s || s.item !== 'measure' || !s.sound) throw new Error('The clicks stopped before the phone was done.');
         const d = apart(x, sr);
+        await send('listened', { d: typeof d === 'number' ? Math.round(d * 1000) : null });
+        if (!s || s.item !== 'measure' || !s.sound) throw new Error('The clicks stopped before the phone was done.');
         if (d === 'tv') throw new Error('The phone heard the speaker but not the TV. Turn the TV up a little and try again.');
         if (d === 'speaker') throw new Error('The phone heard the TV but not ' + Catfin.esc(s.sound.name) + '. Turn it up a little and try again.');
         if (d === null) throw new Error('The clicks weren’t clear enough. Turn both up a little, or hold the phone closer, and try again.');
-        const off = d * 1000 + (s.sound.heard || 0);  // ms the speaker is heard later than it should be
-        results.push(off / 1000);
-        if (round === 1 || Math.abs(off) > 15) await send('sound', { delay: Math.round(s.sound.delay + off) });
-        if (round === 1) await send('measure');  // (from the start again, with the new delay)
+        found.push(used + d * 1000 + (s.sound.heard || 0));
+        const n = found.length;
+        if (n >= 2 && Math.abs(found[n - 1] - found[n - 2]) <= AGREE) done = (found[n - 1] + found[n - 2]) / 2;
+        else if (Math.abs(found[n - 1] - used) > 15) await send('sound', { delay: Math.round(found[n - 1]) });  // (closer for the next check)
       }
+      if (done === null) {
+        await send('sound', { delay: was });
+        throw new Error('The checks didn’t agree (' + found.map((f) => Math.round(f - was) + ' ms').join(', ') + '), so the setting stays as it was. Try again somewhere quieter.');
+      }
+      await send('sound', { delay: Math.round(done) });
       await send('measured');
-      const left = Math.round(Math.abs(results[1]) * 1000);
-      Catfin.toast('Measured: ' + Catfin.esc(s && s.sound ? s.sound.name : 'the speaker') + ' was ' + Math.round(Math.abs(results[0]) * 1000) + ' ms ' +
-        (results[0] > 0 ? 'late' : 'early') + '. Now ' + left + ' ms apart.', 8000);
+      const by = Math.round(done - was);
+      Catfin.toast(Math.abs(by) <= 15 ? 'Measured: it was already right.' : 'Measured: ' + Catfin.esc(s && s.sound ? s.sound.name : 'the speaker') + ' was ' + Math.abs(by) + ' ms ' +
+        (by > 0 ? 'late' : 'early') + '. Two checks agreed, and it’s set now.', 8000);
     } catch (e) {
       try { await send('measured'); } catch (_) { /* nothing was playing any more */ }
       Catfin.toast(Catfin.esc(e && e.name === 'NotAllowedError' ? 'The microphone wasn’t allowed.' : e.message), 7000);
