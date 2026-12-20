@@ -1209,7 +1209,7 @@ class Agent:
         self.session, self.lock = None, threading.Lock()
         self.turns, self.hands = threading.Condition(), {}  # each phone's next button (turn())
         self.files, self.files_lock = None, threading.Lock()
-        self.no_menu = False  # the menu didn't open the last time
+        self.no_menu = False  # videos end on the TV's own picture: the menu wasn't asked for, or it didn't open the last time
 
     def take_files(self, session, host):
         """The address the Chromecast reads from, for this session from now on. A session that is still winding down
@@ -1284,8 +1284,7 @@ class Agent:
         s = self.session
         if s and not s.over:
             s.end()  # (another device, or another phone: the last one stops, the new one takes over)
-        if not iid:
-            self.no_menu = False
+        self.no_menu = bool(iid) and q.get("menu") is not True  # (after a video the menu comes only if it was wanted)
         new = Session(self, device, iid, position)
         if s:  # (its apps may be there for another moment: not to be taken for the new ones)
             if s.device["id"] == device["id"]:

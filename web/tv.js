@@ -5,7 +5,9 @@
 // (A keyboard works too: arrows, Enter, Escape, H, space.) A Chromecast's browser may be years old: plain JavaScript.
 // It is also very slow. So: where everything is gets measured once, when a page is drawn; a button then only moves things
 // by `transform`, in one step (an animation stutters there), and every button is shown by itself, also when several arrive
-// together. Words and pictures follow once nobody presses, a little at a time, so that a button never waits long for them;
+// together. What it is slowest at is painting: a button that comes while something big is being painted waits for it. So most
+// buttons move the ring and nothing else (a row turns over like a page when the ring leaves it), the big picture stays the same
+// on a page, and words and pictures follow once nobody presses, a little at a time;
 // pictures come in the size they're shown.
 'use strict';
 
@@ -115,7 +117,7 @@
 
   // ---------- pages: { kind, id, text, rows: [{ name, items, c }], r, info, pic, snap, busy }; r and c: where the highlight is
   const build = {
-    home: (d) => ({ snap: true, rows: [['Continue watching', d.continue.map(goingOn)], ['Library', doors(d)], ['Series', d.shows.map(poster)], ['Movies', d.films.map(poster)], ['Watched', d.watched.filter((x) => !x.gone).map(poster)]]
+    home: (d) => ({ snap: true, pic: (d.continue.map((x) => art(x.kind === 'episode' ? x.show : x)).concat(d.shows.map(art), d.films.map(art)).find((a) => a.backdrop) || {}).backdrop, rows: [['Continue watching', d.continue.map(goingOn)], ['Library', doors(d)], ['Series', d.shows.map(poster)], ['Movies', d.films.map(poster)], ['Watched', d.watched.filter((x) => !x.gone).map(poster)]]
       .filter((r) => r[1].length).map((r) => ({ name: r[0], items: r[1] })),
     busy: d.continue.concat(d.films).some(busy) || d.shows.some((s) => s.busy) }),
     library: (d, page) => {
@@ -191,6 +193,7 @@
     try {
       const got = await read(PATH[page.kind](page.id));
       if (top() !== page || same(got.text) === page.text) { if (top() === page) again(page); return; }
+      if (pressing() && page.busy) return again(page);
       page.text = same(got.text);
       make(page, got.d);
       draw();
@@ -199,16 +202,19 @@
 
   // ---------- on the screen
   let lookAgain = null;
+  const pressing = () => Date.now() - lastMove < 3000;  // (drawing a page anew is the slowest thing of all: never in between)
   function again(page) {
     clearTimeout(lookAgain);
-    if (page.busy) lookAgain = setTimeout(() => { if (top() === page && !resting) refresh(); }, FRESH);
+    if (page.busy) lookAgain = setTimeout(() => { if (top() !== page || resting) return; if (pressing()) again(page); else refresh(); }, FRESH);
   }
+  let drawn = null;
   function draw() {
     const page = top(), box = $('#rows');
     document.body.classList.toggle('lib', page.kind === 'library');
-    box.innerHTML = page.rows.length ? '<div class="all">' + (page.head ? '<h1>' + esc(page.head) + '</h1>' : '') + page.rows.map((r) => '<section class="shelf">' + (page.snap && r.name !== 'Library' ? '<h2>' + esc(r.name) + '</h2>' : '') +
+    const html = page.rows.length ? '<div class="all">' + (page.head ? '<h1>' + esc(page.head) + '</h1>' : '') + page.rows.map((r) => '<section class="shelf">' + (page.snap && r.name !== 'Library' ? '<h2>' + esc(r.name) + '</h2>' : '') +
       '<div class="strip' + (r.cls || r.name === 'seasons' ? ' seasons' : r.grid ? ' eight' : r.name === 'Library' || r.name === 'do' ? ' roomy' : '') + '">' + r.items.map((x) => x.html).join('') + '</div></section>').join('') + (page.empty ? '<p class="empty">' + page.empty + '</p>' : '') + '</div><div id="ring"></div>'
       : '<p class="empty">Nothing here yet. Plug the drive into the server, and what’s on it shows up here.</p>';
+    if (html !== drawn) { drawn = html; box.innerHTML = html; }  // (news that can't be seen here costs nothing)
     if (page.rows.length) measure(page);
     light();
     again(page);
@@ -237,14 +243,20 @@
     page.y = page.wide = null;
   }
   const slide = (el, x, y) => { el.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)'; };
+  // How far a row is turned: it stays while the thing is in sight, else that becomes the first one (or the last, going back)
+  function place(r, box) {
+    const x = r.x || 0, fits = (v) => Math.min(r.far, Math.max(0, v));
+    if (r.x !== null && box.x >= x + 40 && box.x + box.w <= x + 1240) return x;
+    return fits(box.x < x ? box.x + box.w - 1170 : box.x - 110);  // (a little of the next one shows)
+  }
   // The ring where it belongs, and the rows slid so that it can be seen. Only what changes is touched.
   let after = null, backTimer = null, lastMove = 0;
   function light() {
     const page = top(), r = page.rows[page.r];
     if (!r) { $('#info').innerHTML = ''; return; }
     const y = page.snap ? r.y - 2 : Math.max(0, r.y + r.h - page.h), box = r.boxes[r.c];
-    const x = Math.min(r.far, Math.max(0, box.x - (r.c ? 110 : 48)));  // (a little of the one before it stays)
-    if (r.x === null) page.rows.forEach((o) => { if (o !== r) { o.x = Math.min(o.far, Math.max(0, o.boxes[o.c].x - (o.c ? 110 : 48))); slide(o.strip, -o.x, 0); } });
+    const x = place(r, box);
+    if (r.x === null) page.rows.forEach((o) => { if (o !== r) { o.x = place(o, o.boxes[o.c]); slide(o.strip, -o.x, 0); } });
     if (r.x !== x) { r.x = x; slide(r.strip, -x, 0); }
     if (page.y !== y) { page.y = y; slide($('#rows .all'), 0, -y); }
     page.rows.forEach((o, i) => {
@@ -264,7 +276,7 @@
     lastMove = now;
     clearTimeout(after);
     clearTimeout(backTimer);
-    after = setTimeout(settle, quick ? 320 : 110);
+    after = setTimeout(settle, quick ? 450 : 250);
   }
   let told = null;
   function settle() {
@@ -274,12 +286,12 @@
     if (info !== told) { told = info; $('#info').innerHTML = info; }
     // then the pictures, two at a time, the nearest first; then the big one; then the page OK would open. A button stops it.
     const near = [];
-    page.rows.forEach((o, i) => { if (i >= page.r - 1 && i <= page.r + 2) o.els.forEach((el, k) => { if (k > o.c - 4 && k < o.c + 10 && el.querySelector('img[data-src]')) near.push([Math.abs(k - o.c) + (o === r ? 0 : 5), el]); }); });
+    page.rows.forEach((o, i) => { if (i >= page.r - 1 && i <= page.r + 2) o.els.forEach((el, k) => { if (k > o.c - 8 && k < o.c + 14 && el.querySelector('img[data-src]')) near.push([Math.abs(k - o.c) + (o === r ? 0 : 5), el]); }); });
     near.sort((a, b) => a[0] - b[0]);
     const rest = () => {
       if (top() !== page) return;
-      if (near.length) { near.splice(0, 2).forEach((p) => picture(p[1])); after = setTimeout(rest, 30); return; }
-      backdrop(url(x.pic || page.pic) || null);
+      if (near.length) { near.splice(0, 2).forEach((p) => picture(p[1])); after = setTimeout(rest, 60); return; }
+      backdrop(url(page.pic) || null);
       after = setTimeout(() => { if (top() !== page) return; if (x.to) fetchAhead(x.to); if (x.seen) x.seen(); }, 250);
     };
     clearTimeout(after);
@@ -360,9 +372,10 @@
     draw();
     refresh();
   }
+  let hinted = false;
   function press(key) {
     if (awake() || starting || !top()) return;  // (the first button only lights the screen)
-    $('#hint').classList.add('off');
+    if (!hinted) { hinted = true; $('#hint').classList.add('off'); }
     if (['up', 'down', 'left', 'right'].indexOf(key) >= 0) return move(key);
     show();
     if (key === 'back' || key === 'home') {
@@ -381,21 +394,30 @@
   // Buttons that arrive together are still shown one after the other, quickly, but so that the eye sees each step
   const STEP = 45;
   const line = [];
-  let stepping = false, count = 0, worst = 0;
+  let stepping = false, count = 0, worst = 0, paint = 0, long = 0;  // paint: a button's own time; long: the longest time the page was busy
+  try { new PerformanceObserver((l) => l.getEntries().forEach((e) => { long = Math.max(long, Math.round(e.duration)); })).observe({ entryTypes: ['longtask'] }); } catch (_) { /* an old browser */ }
+  function device() {
+    let gpu = '';
+    try { const g = document.createElement('canvas').getContext('webgl'), x = g.getExtension('WEBGL_debug_renderer_info'); gpu = g.getParameter(x.UNMASKED_RENDERER_WEBGL); g.getExtension('WEBGL_lose_context').loseContext(); } catch (_) { /* none */ }
+    const v = navigator.userAgent.match(/(Chrome|CrKey)[/][0-9.]+/g) || [];
+    return [window.innerWidth + 'x' + window.innerHeight + ' at ' + window.devicePixelRatio, 'screen ' + screen.width + 'x' + screen.height, navigator.hardwareConcurrency + ' cores', (navigator.deviceMemory || '?') + ' GB', gpu].concat(v).join(', ');
+  }
   function step() {
     const b = line.shift();
     stepping = !!b;
     if (!b) return;
+    const began = performance.now();
     press(b.key);
     show();
     requestAnimationFrame(() => setTimeout(() => {  // (now it is on the screen)
       const ms = Math.round(performance.now() - b.t);
+      paint = Math.max(paint, Math.round(performance.now() - began));
       count += 1;
       worst = Math.max(worst, ms);
       if (Date.now() - told_at >= 3000) {  // now and then: how long it took (the server's log)
         told_at = Date.now();
-        here('?n=' + b.n + '&ms=' + ms + '&c=' + count + '&worst=' + worst);
-        count = worst = 0;
+        here('?n=' + b.n + '&ms=' + ms + '&c=' + count + '&worst=' + worst + '&paint=' + paint + '&long=' + long);
+        count = worst = paint = long = 0;
       }
       setTimeout(step, line.length > 8 ? 0 : line.length ? STEP : 0);
     }, 0));
@@ -409,6 +431,7 @@
       if (!stepping) step();
     };
     setInterval(here, 20e3, '');
+    setTimeout(() => here('?about=' + encodeURIComponent(device())), 1000);
   }
   const here = (more) => { fetch('here' + more, { cache: 'no-store' }).catch(() => {}); };  // (the page is still there)
   const KEYS = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', Enter: 'ok', Escape: 'back', Backspace: 'back', h: 'home', ' ': 'play' };

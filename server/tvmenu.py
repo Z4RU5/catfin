@@ -10,8 +10,10 @@ Everything is below <path>/:  (nothing), tv.js, tv.css, app.css, icons.js, icon.
   home, show/<id>, item/<id>     what the app's own pages get (state.py)
   art/<id>/<kind>.jpg, thumb/<file id>/<second>.jpg     pictures the server already has, in the size the TV shows them
   keys?after=<n>                 a line that stays open: the remote's buttons, each as it is pressed (server-sent events)
-  here?n=<n>&ms=<ms>&c=<count>&worst=<ms>   the page is still there; that button was on the screen so long after it had
-                                 arrived; how many there were since the last word, and the slowest of them
+  here?n=<n>&ms=<ms>&c=<count>&worst=<ms>&paint=<ms>&long=<ms>   the page is still there; that button was on the screen so long after it had
+                                 arrived; how many there were since the last word, the slowest of them, the
+                                 longest one took to show without waiting, and the longest the page was busy
+  here?about=<words>             what kind of device and browser it is
   POST play {item, start, place}, POST ready {item}
 """
 import json
@@ -132,11 +134,13 @@ class Menu:
             if self.seen:  # (else: the page before this one)
                 self.seen = time.monotonic()
             t = next((t for n, _, t in self.keys if str(n) == q.get("n")), None)
+        if q.get("about"):
+            print("the TV: %s" % re.sub(r"[^ -~]", "?", q["about"])[:300], file=sys.stderr, flush=True)
         if t and (q.get("ms") or "").isdigit():
             took, self.took = self.took, 0
-            many = {k: int(q[k]) if (q.get(k) or "").isdigit() else 0 for k in ("c", "worst")}
-            print("the TV's menu: a button was on the screen after %d ms, %s of them the TV's own work; %d since the last line, the slowest %d ms on the TV; the phone's way here and back up to %d ms"
-                  % ((time.monotonic() - t) * 1000, q["ms"], many["c"], many["worst"], took), file=sys.stderr, flush=True)
+            many = {k: int(q[k]) if (q.get(k) or "").isdigit() else 0 for k in ("c", "worst", "paint", "long")}
+            print("the TV's menu: a button was on the screen after %d ms, %s of them the TV's own work; %d since the last line, the slowest %d ms on the TV (%d to show it, the page busy for up to %d); the phone's way here and back up to %d ms"
+                  % ((time.monotonic() - t) * 1000, q["ms"], many["c"], many["worst"], many["paint"], many["long"], took), file=sys.stderr, flush=True)
 
     # --- the page
     def answer(self, h, head=False):

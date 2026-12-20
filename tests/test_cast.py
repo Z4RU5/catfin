@@ -144,7 +144,7 @@ class Casting(Setting, unittest.TestCase):
     def test_play_and_the_buttons(self):
         db.set_meta("pref_subs", "fre")
         db.run("INSERT INTO state (user, item_id, position, duration, updated_at) VALUES ('me', ?, 200, 600, 1)", (self.iid(1),))
-        self.start()
+        self.start(menu=True)
         s = self.ask("status")
         self.assertEqual((s["title"], s["label"], s["subs"], s["duration"], s["volume"]), ("Harbour Lights", "S1 E1 · The Pier", "fre", 600, 0.5))
         self.assertAlmostEqual(s["position"], 195, delta=2)  # 5 s before the place
@@ -394,9 +394,21 @@ class Menu(Setting, unittest.TestCase):
         self.assertEqual(self.get("here")[0], 200)
         self.assertGreater(m.seen, was + 40)
         with mock.patch("sys.stderr") as err:
-            self.get("here?n=10&ms=31&c=7&worst=90")
+            self.get("here?n=10&ms=31&c=7&worst=90&paint=20&long=60")
             self.get("here?n=10&ms=x")
-        self.assertEqual(sum("31 of them" in str(c) and "7 since the last line, the slowest 90 ms" in str(c) for c in err.write.mock_calls), 1)
+        self.assertEqual(sum("31 of them" in str(c) and "7 since the last line, the slowest 90 ms on the TV (20 to show it, the page busy for up to 60)" in str(c) for c in err.write.mock_calls), 1)
+
+    def test_the_menu_only_when_it_is_wanted(self):
+        self.ask("load", item=self.iid(1), device="tv")  # from the phone, connected without the menu
+        self.assertTrue(wait(lambda: (self.status()["session"] or {}).get("state") == "playing"))
+        self.ask("stop")
+        self.assertTrue(wait(lambda: self.tv.app is None))
+        self.assertEqual((self.status()["menu"], self.tv.pages), (None, 0))
+        self.agent.session.join(8)
+        self.ask("load", item=self.iid(1), device="tv", menu=True)
+        self.assertTrue(wait(lambda: (self.status()["session"] or {}).get("state") == "playing"))
+        self.ask("stop")
+        self.assertTrue(wait(lambda: (self.status()["menu"] or {}).get("state") == "open"), self.status())
 
     def test_buttons_that_overtake_each_other_are_put_in_order(self):
         self.open()
@@ -681,7 +693,7 @@ class SoundOnASpeaker(Setting, unittest.TestCase):
         self.assertIn(self.iid(2), self.made)
 
     def test_the_menu_lets_the_speaker_go_and_the_next_video_takes_it_again(self):
-        self.together(position=0)
+        self.together(position=0, menu=True)
         self.ask("stop")
         self.assertTrue(wait(lambda: self.tv.page and self.nest.app is None))
         self.ask("volume", level=0.4)  # in the menu the buttons are for the TV
