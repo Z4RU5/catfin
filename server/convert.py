@@ -128,20 +128,19 @@ def _external_subs(data, f, n):
     return made
 
 
-def prepare(data, f):
-    """Everything in one read of the file (a pass per subtitle language would read a large file once per language):
-    the MP4 when one is needed, and every text subtitle inside the file as WebVTT. Raises OSError when ffmpeg fails; work() then tries the old way."""
+def plan(data, f):
+    """What one read of a file makes: `args` (ffmpeg's options after its input), `outs` ((tmp, final) pairs), and
+    what record() needs afterwards. The drive agent uses it too, feeding ffmpeg the bytes as it copies them."""
     info = json.loads(f["probe_json"] or "{}")
     p = pick_for(f)  # the choice as it stands now (a show's own soundtrack may have been chosen since the probe)
     if p:
         info["audio_pick"] = p["index"]
         f = dict(f, acodec=p.get("codec") or f["acodec"], probe_json=json.dumps(info))
-    src = os.path.join(data, "library", f["rel_path"])
     out_dir = os.path.join(data, "converted")
     os.makedirs(out_dir, exist_ok=True)
     remuxing = f["status"] in ("needs_convert", "converting")
     embedded = sorted((s for s in info.get("subs", []) if s.get("text")), key=lambda s: probe.rank(s.get("lang")))
-    args, outs = ["-progress", "pipe:1", "-i", src], []
+    args, outs = [], []
     if remuxing:
         final = os.path.join(out_dir, f["id"] + ".mp4")
         args += _mp4_args(f) + [final + ".tmp"]
@@ -150,27 +149,49 @@ def prepare(data, f):
         final = os.path.join(out_dir, "%s.%d.vtt" % (f["id"], n))
         args += ["-map", "0:%d" % s["index"], "-c:s", "webvtt", "-f", "webvtt", final + ".tmp"]
         outs.append((final + ".tmp", final))
-    if outs:
-        if remuxing:
-            db.run("UPDATE files SET status='converting', progress=0, error=NULL WHERE id=?", (f["id"],))
-        try:
-            _ffmpeg(args, f["duration"] if remuxing else None, _progress_of(f))
-        except Exception:
-            for tmp, _ in outs:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-            raise
-        for tmp, final in outs:
-            os.replace(tmp, final)
+    return {"f": f, "info": info, "pick": p, "remuxing": remuxing, "embedded": embedded, "args": args, "outs": outs}
+
+
+def discard(pl):
+    for tmp, _ in pl["outs"]:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def keep(pl):
+    for tmp, final in pl["outs"]:
+        os.replace(tmp, final)
+
+
+def record(data, pl):
+    """The files row once the plan's outputs are in place: the subtitles it has, and the MP4 as what plays."""
+    f, info, p, embedded = pl["f"], pl["info"], pl["pick"], pl["embedded"]
     made = [{"n": n, "lang": s.get("lang") or "und", "label": probe.language_name(s.get("lang"), s.get("title"))} for n, s in enumerate(embedded)]
     made = _external_subs(data, f, len(embedded)) + made  # a file put beside the video wins over the same language inside it
-    if remuxing:
+    if pl["remuxing"]:
         if p:
             info["prepared_audio"] = probe.canon(p.get("lang"))  # what the copy on the server really holds
         db.run("UPDATE files SET status='converted', progress=1, play_path=?, mime='video/mp4', acodec=? WHERE id=?",
                ("converted/%s.mp4" % f["id"], f["acodec"], f["id"]))
     info["vtt"] = made
     db.run("UPDATE files SET probe_json=? WHERE id=?", (json.dumps(info), f["id"]))
+
+
+def prepare(data, f):
+    """Everything in one read of the file (a pass per subtitle language would read a large file once per language):
+    the MP4 when one is needed, and every text subtitle inside the file as WebVTT. Raises OSError when ffmpeg fails; work() then tries the old way."""
+    pl = plan(data, f)
+    if pl["outs"]:
+        if pl["remuxing"]:
+            db.run("UPDATE files SET status='converting', progress=0, error=NULL WHERE id=?", (f["id"],))
+        src = os.path.join(data, "library", f["rel_path"])
+        try:
+            _ffmpeg(["-progress", "pipe:1", "-i", src] + pl["args"], f["duration"] if pl["remuxing"] else None, _progress_of(f))
+        except Exception:
+            discard(pl)
+            raise
+        keep(pl)
+    record(data, pl)
 
 
 def remux(data, f):

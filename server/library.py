@@ -102,7 +102,7 @@ def _scan(data, do_probe):
             else:
                 added += 1
                 stale = os.path.join(data, "converted", fid + ".mp4")  # made from the file before it changed
-                if os.path.exists(stale):
+                if old and os.path.exists(stale):  # (a new file's one was made while it was copied: catfin_drive.Tee)
                     os.remove(stale)
                 db.run("""INSERT INTO files (id, item_id, rel_path, role, size, mtime, status, play_path)
                           VALUES (?,?,?,?,?,?,'new',?)

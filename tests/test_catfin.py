@@ -1,4 +1,4 @@
-"""Catfin's tests: standard library only, run on Windows or Linux without ffmpeg.
+"""Catfin's tests: standard library only, run on Windows or Linux without ffmpeg (the few that need it skip).
 
   python -m unittest discover -s tests       (run in the app folder)
 """
@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -30,6 +31,7 @@ import keep  # noqa: E402
 import library  # noqa: E402
 import logs  # noqa: E402
 import names  # noqa: E402
+import probe  # noqa: E402
 import security  # noqa: E402
 import segments  # noqa: E402
 import state  # noqa: E402
@@ -631,6 +633,36 @@ class Drive(unittest.TestCase):
             with open(p, "rb") as f:
                 return hashlib.sha256(f.read()).hexdigest()
         self.assertEqual(sha(self.big), sha(dst))
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+class ConvertWhileCopying(unittest.TestCase):
+    """A file that needs converting is ready the moment its copy ends: no wait for the converter afterwards."""
+
+    def test_ready_when_copied(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        src, data = os.path.join(root, "drive", "media"), os.path.join(root, "data")
+        os.makedirs(os.path.join(src, "Film.2020"))
+        srt = os.path.join(root, "in.srt")
+        with open(srt, "w", encoding="utf-8") as f:
+            f.write("1\n00:00:00,500 --> 00:00:01,500\nHello\n")
+        film = os.path.join(src, "Film.2020", "Film.2020.mkv")
+        subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=25",
+                        "-f", "lavfi", "-i", "sine=duration=2", "-i", srt, "-map", "0", "-map", "1", "-map", "2",
+                        "-c:v", "libx264", "-c:a", "ac3", "-c:s", "srt", film], check=True)
+        shutil.copy(srt, os.path.join(src, "Film.2020", "Film.2020.fr.srt"))
+        db.open_db(os.path.join(data, "catfin.db"))
+        self.addCleanup(db.close)
+        drive.catalogue(src)
+        item = library.item_id("film:film|2020")
+        drive.get(item)
+        catfin_drive.work(data, src, once=True)
+        f = db.row("SELECT * FROM files WHERE item_id=? AND role='video'", (item,))
+        self.assertEqual((f["status"], f["play_path"]), ("converted", "converted/%s.mp4" % f["id"]))
+        self.assertEqual([v["lang"] for v in json.loads(f["probe_json"])["vtt"]], ["fr", "und"])  # beside it, then inside
+        out = probe.summarize(probe.ffprobe(os.path.join(data, f["play_path"])), ".mp4")
+        self.assertEqual((out["status"], out["acodec"]), ("ok", "aac"))
 
 
 class KeepReady(unittest.TestCase):
