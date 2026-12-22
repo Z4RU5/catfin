@@ -107,6 +107,7 @@ def get(iid, season=None):
     for i in _items(iid, season):
         if on_server(i):
             continue
+        at = db.now()  # (one time for its files: the drive agent then takes the subtitles before the video)
         for f in db.rows("SELECT rel_path, size FROM drive_files WHERE item_id=? AND present=1 ORDER BY role DESC, rel_path", (i,)):
             w = db.row("SELECT status FROM wanted WHERE rel_path=?", (f["rel_path"],))
             if w and w["status"] in ("queued", "copying"):
@@ -114,7 +115,7 @@ def get(iid, season=None):
             db.run("""INSERT INTO wanted (rel_path, item_id, size, status, bytes_done, requested_at, updated_at)
                       VALUES (?,?,?,'queued',0,?,?) ON CONFLICT(rel_path) DO UPDATE SET status='queued', message=NULL,
                       size=excluded.size, requested_at=excluded.requested_at, updated_at=excluded.updated_at""",
-                   (f["rel_path"], i, f["size"], db.now(), db.now()))
+                   (f["rel_path"], i, f["size"], at, at))
             n += 1
             size += f["size"] or 0
     return {"queued": n, "bytes": size}

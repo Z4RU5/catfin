@@ -9,7 +9,8 @@
    rename. A cancel from the app is noticed between pieces. A video that needs converting is converted in the same pass:
    ffmpeg is fed the bytes as they are copied (Tee), so it is ready when the copy ends. After each file the server's
    library is rescanned; the server's converter takes anything left from there.
-3. In between, probes the drive's files (length and codecs), a few at a time.
+3. In between, probes the drive's files (length and codecs), a few at a time, then takes the pictures for the titles'
+   pages from them (gallery.py).
 It writes a heartbeat into the database every few seconds (the app's "drive connected") and ends when the drive is
 gone (the device node disappears or the folder stops answering), or with --once when there is nothing left to do.
 The drive is only ever opened for reading; systemd mounts it read-only before and unmounts it after.
@@ -29,6 +30,7 @@ sys.path.insert(0, HERE)
 import convert  # noqa: E402
 import db  # noqa: E402
 import drive  # noqa: E402
+import gallery  # noqa: E402
 import library  # noqa: E402
 import names  # noqa: E402
 import probe  # noqa: E402
@@ -246,7 +248,7 @@ def work(data, src, device=None, once=False):
                     db.run("UPDATE wanted SET status='failed', message=? WHERE rel_path=?", (str(e)[:300], job["rel_path"]))
                 continue
             try:
-                if drive.probe_one(src):
+                if drive.probe_one(src) or gallery.frames_one(data, src, True, beat, next_job):
                     continue
             except OSError:
                 break

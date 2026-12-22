@@ -62,9 +62,10 @@ Android there is also a small app around it, which your own server hands out. No
   the headphones' play button goes on with the last book even when the app is closed. Downloads are the app's own files and
   continue where they were after a lost network. It updates itself from your server (Settings ▸ Update the app).
 - **Posters, stills, descriptions and ratings** (IMDb, Rotten Tomatoes) from open sources that need no account or API
-  key: TVmaze, IMDb's public rating files and title lookup, Wikidata and Wikipedia (TheIntroDB for the skip
+  key: TVmaze, IMDb's public rating files and title lookup, Metahub, Wikidata and Wikipedia (TheIntroDB for the skip
   buttons, Audible's public catalogue for books: description, series, and chapter names where the file has only numbers). Only the server fetches them; your
-  phone only ever talks to your server.
+  phone only ever talks to your server. A title's page also has a row of pictures: a series' other backgrounds, and frames from the video
+  itself, taken from the drive while it is plugged in, so a film that isn't ready yet has them too.
 
 ## How it is built
 
@@ -173,7 +174,7 @@ python server/catfin.py --dev --data <a folder with a library/ folder inside>
 
 Series data and pictures come from [TVmaze](https://www.tvmaze.com) (CC BY-SA). Ratings come from IMDb's public
 [datasets](https://developer.imdb.com/non-commercial-datasets/) (for personal, non-commercial use), film data from
-[Wikidata](https://www.wikidata.org) and [Wikipedia](https://www.wikipedia.org), book data from Audible's catalogue. Catfin is not affiliated with any of
+[Wikidata](https://www.wikidata.org) and [Wikipedia](https://www.wikipedia.org), film backgrounds from Metahub, book data from Audible's catalogue. Catfin is not affiliated with any of
 them. It plays files you put on your own disk; what you put there is up to you.
 
 ## License

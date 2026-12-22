@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS track_prefs (
   group_id TEXT PRIMARY KEY, audio TEXT, subs TEXT, updated_at REAL);
 CREATE TABLE IF NOT EXISTS segments (
   item_id TEXT PRIMARY KEY, local TEXT, local_tried TEXT, local_at REAL, online TEXT, online_at REAL, result TEXT);
+CREATE TABLE IF NOT EXISTS pictures (item_id TEXT PRIMARY KEY, web INTEGER, web_at REAL, frames INTEGER, frames_at REAL);
 CREATE TABLE IF NOT EXISTS keep_ready (show_id TEXT PRIMARY KEY, on_at REAL);
 CREATE TABLE IF NOT EXISTS keep_picks (item_id TEXT PRIMARY KEY, show_id TEXT, at REAL);
 CREATE TABLE IF NOT EXISTS bookmarks (

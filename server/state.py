@@ -7,6 +7,7 @@ import time
 import convert
 import db
 import drive
+import gallery
 import keep
 import probe
 import segments
@@ -219,6 +220,8 @@ def item_view(user, iid):
     out.update({"file": _file_view(main_file(iid)), "prev": prev, "next": nxt, "drive_connected": drive.connected(), "drive_rate": drive.rate(),
                 "segments": segments.view(iid),  # where the recap and the intro are, for the skip button
                 "next_brief": _brief(user, item(nxt)) if nxt else None})
+    if it["kind"] == "film":
+        out["pictures"] = gallery.addresses(iid)
     if it["kind"] == "episode":
         show = item(it["parent_id"])
         out["show"] = {"id": show["id"], "title": title_of(show), "art": info(show)["art"]}
@@ -241,7 +244,7 @@ def show_view(user, sid):
             "gone": all(e["where"] == "gone" for e in eps), "on_server": sum(e["where"] == "server" for e in eps), "drive_connected": drive.connected(),
             "drive_rate": drive.rate(), "keep_ready": keep.is_on(sid), "keep": dict(zip(("ahead", "after"), keep.settings())),
             "seasons": [{"season": s, "episodes": seasons[s]} for s in sorted(seasons)],
-            "up_next": up["id"] if up else None}
+            "up_next": up["id"] if up else None, "pictures": gallery.addresses(sid)}
 
 
 def _up_next(eps):

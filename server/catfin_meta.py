@@ -6,7 +6,7 @@ to the internet, and a phone never does: every picture is saved on the server an
 
   Series   TVmaze (api.tvmaze.com): the show, its poster and background, every episode's still and summary
   Films    IMDb's suggestion lookup (poster, IMDb id), Wikidata (Wikipedia article, genres, Rotten Tomatoes score),
-           Wikipedia (the description); the background is a frame from the film itself (the left eye of a 3D one)
+           Wikipedia (the description), Metahub (the background, by IMDb id; where it has none, a frame of the film)
   Ratings  IMDb's own rating files (datasets.imdbws.com, for personal use), refreshed weekly: shows, films, episodes
   Books    Audible's public catalogue: the series, the description, the narrator, the chapter names (laid over the file's
            own chapters only when the two really are the same recording), and a cover where the file has none
@@ -37,13 +37,15 @@ sys.path.insert(0, HERE)
 
 import books  # noqa: E402
 import db  # noqa: E402
+import drive  # noqa: E402
+import gallery  # noqa: E402
 import segments  # noqa: E402
 
 VERSION = 1
 AGENT = "catfin/1.0 (personal media library on a home server)"
 RETRY_AFTER = 7 * 86400          # a title nothing was found for is tried again a week later
 RATINGS_EVERY = 7 * 86400
-SIZES = {"poster": 600, "backdrop": 1600, "still": 640}
+SIZES = {"poster": 600, "backdrop": 1600, "still": 640, **{"web-%d" % n: gallery.WIDTH for n in range(1, gallery.MOST + 1)}}
 RT = "Q105584"                   # Wikidata: Rotten Tomatoes
 DATA = "/srv/data/catfin"
 
@@ -157,20 +159,7 @@ def save_picture(src_bytes_or_path, iid, kind, crop_left=False, half_sbs=False):
 
 def frame(path, at, iid, kind, stereo=None):
     """A frame from a video file as a picture (a background or a still)."""
-    out = os.path.join(art_dir(iid), kind + ".jpg")
-    tmp = out + ".tmp.jpg"
-    vf = []
-    if stereo and stereo.startswith("sbs"):
-        vf.append("crop=iw/2:ih:0:0")
-        if stereo == "sbs-half":
-            vf.append("scale=iw*2:ih")
-    vf.append("scale='min(%d,iw)':-2" % SIZES[kind])
-    r = subprocess.run([ffmpeg(), "-hide_banner", "-v", "error", "-y", "-ss", "%.1f" % at, "-i", path, "-frames:v", "1",
-                        "-vf", ",".join(vf), "-q:v", "4", tmp], capture_output=True, timeout=90)
-    if r.returncode == 0 and os.path.exists(tmp):
-        os.replace(tmp, out)
-        return True
-    return False
+    return gallery.shot(path, at, os.path.join(art_dir(iid), kind + ".jpg"), SIZES[kind], stereo)
 
 
 def video_of(iid):
@@ -231,6 +220,12 @@ def same(a, b):
 
 
 # ---------- series (TVmaze)
+def backgrounds(images):
+    """TVmaze's backgrounds of a show: its main one first, then the biggest."""
+    bgs = [i for i in images if i.get("type") == "background" and ((i.get("resolutions") or {}).get("original") or {}).get("url")]
+    return sorted(bgs, key=lambda i: (not i.get("main"), -(i["resolutions"]["original"].get("width") or 0)))
+
+
 def fetch_show(show, force=False):
     ov = overrides().get(show["id"], {})
     if ov.get("tvmaze"):
@@ -250,8 +245,7 @@ def fetch_show(show, force=False):
     m.update({k: old[k] for k in ("imdb_rating", "imdb_votes") if k in old})
     img = (s.get("image") or {}).get("original")
     m["poster"] = bool(img) and save_picture(get(img, binary=True), show["id"], "poster")
-    bgs = [i for i in emb.get("images", []) if i.get("type") == "background"]
-    bgs.sort(key=lambda i: (not i.get("main"), -((i.get("resolutions") or {}).get("original") or {}).get("width", 0)))
+    bgs = backgrounds(emb.get("images", []))
     if bgs:
         m["backdrop"] = save_picture(get(bgs[0]["resolutions"]["original"]["url"], binary=True), show["id"], "backdrop")
     put_meta(show["id"], m)
@@ -356,6 +350,8 @@ def fetch_film(film):
         # Amazon's image server makes any size: ask for the poster's width
         img = re.sub(r"\._V1_.*(\.\w+)$", r"._V1_SX%d\1" % SIZES["poster"], img)
         m["poster"] = save_picture(get(img, binary=True), film["id"], "poster")
+    if has_backdrop(film["id"]):
+        m["backdrop"] = True
     m["more"] = True  # the description, score and genres: film_details(), for all new films in one go
     put_meta(film["id"], m)
     log("film", film["title"], "->", hit.get("l"), hit["id"])
@@ -461,6 +457,43 @@ def fetch_book(it):
     log("book", it["title"], "->", name, p["asin"], "with chapter names" if found else "without chapter names")
 
 
+# ---------- several pictures for a title's page
+def has_backdrop(iid):
+    return os.path.exists(os.path.join(DATA, "meta", iid, "backdrop.jpg"))
+
+
+def pictures(force=()):
+    """A film's background (its poster came alone), and a series' other backgrounds. Once for each title; one without any
+    background is tried again a week later. Frames from the videos come on top: gallery.py."""
+    for it in db.rows("""SELECT i.*, p.web_at FROM items i LEFT JOIN pictures p ON p.item_id=i.id
+                         WHERE i.kind IN ('film','show') AND i.meta_json IS NOT NULL ORDER BY i.added_at DESC"""):
+        iid, m, n = it["id"], meta_of(it), 0
+        if iid not in force and it["web_at"] and (has_backdrop(iid) or time.time() - it["web_at"] < RETRY_AFTER):
+            continue
+        try:
+            if it["kind"] == "film" and m.get("imdb") and (iid in force or not has_backdrop(iid)):
+                pic = get("https://images.metahub.space/background/large/%s/img" % m["imdb"], binary=True)
+                if pic and save_picture(pic, iid, "backdrop"):
+                    m["backdrop"] = True
+                    db.run("UPDATE items SET meta_json=? WHERE id=?", (json.dumps(m), iid))
+            elif it["kind"] == "show" and m.get("tvmaze"):
+                for bg in backgrounds(get("https://api.tvmaze.com/shows/%d/images" % m["tvmaze"]) or [])[1:gallery.MOST + 1]:
+                    pic = get(bg["resolutions"]["original"]["url"], binary=True)
+                    if pic and save_picture(pic, iid, "web-%d" % (n + 1)):
+                        n += 1
+            gallery.note(iid, "web", n)
+        except Resting:
+            raise
+        except Exception as e:  # noqa: BLE001 - one title must not stop the others
+            log("no pictures for now:", it["title"], e)
+
+
+def server_frames():
+    """Frames from the server's own files, while the drive is away (plugged in, its agent takes them from there)."""
+    while not drive.connected() and gallery.frames_one(DATA, DATA, False):
+        pass
+
+
 # ---------- backgrounds and stills from the videos themselves, where the internet had none
 def frames():
     for it in db.rows("SELECT * FROM items WHERE kind IN ('film','show') AND missing=0"):
@@ -538,8 +571,12 @@ def run(data, force_ids=(), everything=False):
                 fetch_film(it)
         except Exception as e:  # noqa: BLE001 - one title must not stop the others
             log("failed:", it["title"], e)
+    try:
+        pictures({i["id"] for i in db.rows("SELECT id FROM items")} if everything else force_ids)
+    except Exception as e:  # noqa: BLE001
+        log("pictures", "failed:" if not isinstance(e, Resting) else "later:", e)
     frames()
-    for what, job in (("details", film_details), ("descriptions", film_stories), ("episodes", episodes_of_known_shows),
+    for what, job in (("frames", server_frames), ("details", film_details), ("descriptions", film_stories), ("episodes", episodes_of_known_shows),
                       ("intro and recap times", lambda: segments.run(DATA, get))):
         try:
             job()

@@ -239,6 +239,41 @@ function whereYouStopped(c) {
 // a picture fades in when it has arrived (the CSP allows no inline handlers, so one listener catches them all)
 document.addEventListener('load', (e) => { if (e.target.tagName === 'IMG') e.target.classList.add('in'); }, true);
 
+// The pictures on a title's own page: a row to swipe through; a tap opens them over the whole screen (`shots()` wires it)
+const shotRow = (d) => (d.pictures || []).length ? '<section class="shelf"><h2>Pictures</h2><div class="strip">' + d.pictures.map((p, i) =>
+  '<button class="shot" data-shot="' + i + '" aria-label="Picture ' + (i + 1) + ' of ' + d.pictures.length + '">' + img(p) + '</button>').join('') + '</div></section>' : '';
+function shots(d) {
+  view.querySelectorAll('[data-shot]').forEach((b) => b.addEventListener('click', () => gallery(d.pictures, Number(b.dataset.shot))));
+}
+function gallery(list, at) {
+  const wrap = document.createElement('div');
+  wrap.className = 'sheet-wrap gallery';
+  wrap.innerHTML = '<div class="reel" role="dialog" aria-modal="true" aria-label="Pictures">' + list.map((p) => '<div>' + img(p) + '</div>').join('') + '</div>' +
+    '<span class="count"></span><button class="iconbtn close" data-a="close" aria-label="Close">' + I('x') + '</button>' +
+    (list.length > 1 ? '<button class="iconbtn prev" data-a="-1" aria-label="Previous picture">' + I('back') + '</button><button class="iconbtn next" data-a="1" aria-label="Next picture">' + I('go') + '</button>' : '');
+  const reel = wrap.firstChild, now = () => Math.round(reel.scrollLeft / (reel.clientWidth || 1));
+  const count = () => { wrap.querySelector('.count').textContent = Math.min(now() + 1, list.length) + ' / ' + list.length; };
+  const step = (n) => reel.scrollTo({ left: Math.max(0, Math.min(list.length - 1, now() + n)) * reel.clientWidth, behavior: 'smooth' });
+  const key = (e) => {
+    if (e.key === 'Escape') done(); else if (e.key === 'ArrowLeft') step(-1); else if (e.key === 'ArrowRight') step(1); else return;
+    e.preventDefault(); e.stopPropagation();
+  };
+  const hide = () => { document.removeEventListener('keydown', key, true); wrap.classList.add('out'); setTimeout(() => wrap.remove(), 180); };
+  const leave = layer(hide);
+  const done = () => { hide(); leave(); };
+  wrap.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const b = e.target.closest('[data-a]');
+    if (b && b.dataset.a !== 'close') step(Number(b.dataset.a)); else if (b || e.target.tagName !== 'IMG') done();
+  });
+  reel.addEventListener('scroll', count, { passive: true });
+  document.addEventListener('keydown', key, true);
+  document.body.appendChild(wrap);
+  reel.scrollLeft = at * reel.clientWidth;
+  count();
+  wrap.querySelector('.close').focus({ preventScroll: true });
+}
+
 // ---------- small pieces
 function bar(p) { return p > 0 ? '<div class="bar"><i data-w="' + p + '"></i></div>' : ''; }
 // under a preview: how far it was watched. Watched to the end is a quiet full line, unless it is being watched again.
@@ -568,7 +603,7 @@ function renderShow(d) {
     after: '<div class="row-actions">' + stars(id, d.rating) + '</div>' + (d.gone ? '<p class="under-btn">' + GONE + '</p>' : upEp ? lineFor(upEp) : ''),
     fallback: upEp ? stillOf(upEp) : null,
   });
-  h += '<div class="page under">';
+  h += shotRow(d) + '<div class="page under">';
   // The next episodes ready without asking: they come by themselves, watched ones go again later (Settings)
   const after = { now: 'Watched ones are cleared once you’ve finished them.', 1: 'Watched ones are cleared a day later.', never: 'Watched ones stay.' }[d.keep.after] || 'Watched ones are cleared ' + d.keep.after + ' days later.';
   if (!d.gone) h += '<button class="switchrow" role="switch" data-keep="' + id + '" aria-checked="' + !!d.keep_ready + '"><span class="grow"><b>Always have the next ' + (d.keep.ahead > 1 ? d.keep.ahead + ' episodes' : 'episode') + ' ready</b>' +
@@ -601,6 +636,7 @@ function renderShow(d) {
   h += '</ul></div>' + (on ? pickBar(d) : '');
   draw(h);
   paint(view);
+  shots(d);
   view.querySelectorAll('[data-season]').forEach((b) => b.addEventListener('click', () => { showSeason[id] = Number(b.dataset.season); renderShow(d); }));
   const strip = $('.seasons'), tab = $('.seasons .on');
   strip.scrollLeft = tab.offsetLeft - strip.offsetLeft - (strip.clientWidth - tab.offsetWidth) / 2;  // (many seasons: the open one in sight)
@@ -697,8 +733,9 @@ async function film(id) {
     after: lineFor(d) + (resume ? bar(pct(d)) : '') + '<div class="row-actions">' + stars(id, d.rating) + '<span class="pair">' + tick(d) + dots(id) + '</span></div>' +
       (d.stereo ? '<p class="under-btn">3D side by side: both eyes for now; a VR mode for headsets comes later.</p>' : ''),
     fallback,
-  }));
+  }) + shotRow(d));
   paint(view);
+  shots(d);
   watch('#/film/' + id);
 }
 
@@ -826,7 +863,7 @@ async function about() {
   if (s.problems.length) {
     h += '<h2>Files that can’t play</h2><ul class="list">' + s.problems.map((p) => '<li><span class="grow"><div class="t">' + esc(p.rel_path.split('/').pop()) + '</div><div class="d">' + esc(p.status) + (p.error ? ': ' + esc(p.error) : '') + '</div></span></li>').join('') + '</ul>';
   }
-  draw(h + '<p class="credits">Pictures and descriptions: TVmaze, IMDb, Wikipedia and Wikidata. Ratings: IMDb, Rotten Tomatoes. Books: Audible.</p></div>');
+  draw(h + '<p class="credits">Pictures and descriptions: TVmaze, IMDb, Metahub, Wikipedia and Wikidata. Ratings: IMDb, Rotten Tomatoes. Books: Audible.</p></div>');
   window.Books.wireSettings(view);
   if ($('#newapp')) $('#newapp').addEventListener('click', () => { window.Native.update(); toast('Fetching it… Android then asks to install it.', 5000); });
   $('#rescan').addEventListener('click', async () => { await post('/api/rescan', {}); toast('Looking…'); setTimeout(() => route(), 3000); });

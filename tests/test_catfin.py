@@ -5,6 +5,7 @@
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ import time
 import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server"))
 
@@ -27,6 +29,7 @@ import catfin_stalls  # noqa: E402
 import convert  # noqa: E402
 import db  # noqa: E402
 import drive  # noqa: E402
+import gallery  # noqa: E402
 import keep  # noqa: E402
 import library  # noqa: E402
 import logs  # noqa: E402
@@ -656,13 +659,18 @@ class ConvertWhileCopying(unittest.TestCase):
         self.addCleanup(db.close)
         drive.catalogue(src)
         item = library.item_id("film:film|2020")
-        drive.get(item)
+        clock = itertools.count(1000)
+        with mock.patch.object(db, "now", lambda: next(clock)):  # (never twice the same time)
+            drive.get(item)
         catfin_drive.work(data, src, once=True)
         f = db.row("SELECT * FROM files WHERE item_id=? AND role='video'", (item,))
         self.assertEqual((f["status"], f["play_path"]), ("converted", "converted/%s.mp4" % f["id"]))
         self.assertEqual([v["lang"] for v in json.loads(f["probe_json"])["vtt"]], ["fr", "und"])  # beside it, then inside
         out = probe.summarize(probe.ffprobe(os.path.join(data, f["play_path"])), ".mp4")
         self.assertEqual((out["status"], out["acodec"]), ("ok", "aac"))
+        pictures = state.item_view("me", item)["pictures"]  # and the drive agent took some for its page
+        self.assertEqual(len(pictures), gallery.MOST)
+        self.assertTrue(all(os.path.getsize(os.path.join(data, "meta", *p.split("/")[2:])) for p in pictures))
 
 
 class KeepReady(unittest.TestCase):

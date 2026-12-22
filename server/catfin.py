@@ -229,7 +229,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def art(self, rest, head):
         """Posters, backgrounds and stills that catfin_meta.py saved on the server (a phone never goes to the internet)."""
-        m = re.fullmatch(r"([0-9a-f]{16})/(poster|backdrop|still|cover)\.jpg", rest)
+        m = re.fullmatch(r"([0-9a-f]{16})/(poster|backdrop|still|cover|web-\d|frame-\d)\.jpg", rest)
         full = m and self.inside_data("meta/%s/%s.jpg" % (m.group(1), m.group(2)))
         if not full:
             return self.send(404, "not found\n", "text/plain; charset=utf-8", head=head)
